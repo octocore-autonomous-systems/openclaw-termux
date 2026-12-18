@@ -86,13 +86,15 @@ Each command writes a log to `~/.local/state/openclaw-termux/logs/`, with secret
 ### The Android patch set
 
 [`patch/openclaw-patch-android`](patch/openclaw-patch-android) applies the Android patches to an
-OpenClaw `dist/` tree. It knows 11 patch types: service, dashboard, fs-safe, native, loader, proc,
-migrate, birth, owner, ancestor and lifecycle. It is content-addressed, idempotent and fail-closed:
-a missing or duplicated code anchor aborts before anything is written. The manager runs it only
-against staged trees, and only if its hash matches the pinned value:
+OpenClaw `dist/` tree. It knows 17 patch types: service, dashboard, fs-safe, native, loader, proc,
+migrate, birth, owner, ancestor, lifecycle, backup, pidns, vtab, preserve, vecload and vecnative.
+Where a release already carries an equivalent fix, the patcher reports the type as `upstream`. It
+is content-addressed, idempotent and fail-closed: a missing or duplicated code anchor aborts before
+anything is written. The manager runs it only against staged trees, and only if its hash matches the
+pinned value:
 
 ```text
-sha256  47522583f17ec9472a9065bb7874c03193e97699f94b120b7675a27821661661  patch/openclaw-patch-android
+sha256  2b8f4de6c8aa541bfe41583a7566b80655ac91e19359fb848f8b6b6b3ba60681  patch/openclaw-patch-android
 ```
 
 Changing the patch set means changing that file, this hash and `PATCHER_SHA256` in

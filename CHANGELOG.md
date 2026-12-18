@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Version 1 has no tagged
 
 ## Unreleased
 
+### Changed
+
+- The vendored patcher now matches the one in use on JARVIS (the 2026-11-26 Forge patch set, sha256
+  `2b8f4de6c8aa541bfe41583a7566b80655ac91e19359fb848f8b6b6b3ba60681`). It adds the minified-dist
+  forms of the earlier patches and six patch types: `backup` (backup archive publication), `pidns`
+  (PID-namespace identity), `vtab` (state-upgrade copy of virtual tables), `preserve` (state-upgrade
+  swap without `link(2)`), `vecload` (sqlite-vec platform resolution) and `vecnative` (an Android
+  build of sqlite-vec's `vec0`). It reports a type as `upstream` when a release already fixes it.
+- The synthetic test package carries anchors for every patch type, and a new test checks that every
+  patched module still parses.
+
 ### Added
 
 - Design document for v1 ([docs/design.md](docs/design.md)): paths, command surface and exit codes,

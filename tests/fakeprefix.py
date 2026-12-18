@@ -45,7 +45,8 @@ STUBS = TESTS / "stubs"
 SERVICE = "openclaw-gateway"
 AGENTS = ("proving-ground", "main", "openclaw")
 PLUGINS = ("codex",)
-JS_PATCH_TYPES = ("service", "dashboard", "fs-safe", "loader", "proc", "migrate", "birth", "owner", "ancestor", "lifecycle")
+JS_PATCH_TYPES = ("service", "dashboard", "fs-safe", "loader", "proc", "migrate", "birth", "owner", "ancestor", "lifecycle",
+                  "backup", "pidns", "vtab", "preserve", "vecload")
 
 
 def patcher_constants(names: Iterable[str]) -> dict:
@@ -124,7 +125,23 @@ class FakePrefix:
         _install_stub("openclaw", tree / "openclaw.mjs")
         if native_applied:
             self._make_native_addon(tree)
+            self._make_vec_native(tree)
         return tree
+
+    def _make_vec_native(self, tree: Path) -> None:
+        """Fake an already-built Android sqlite-vec vec0, so the patcher never tries to build one."""
+        c = patcher_constants(["VEC_PKG", "VEC_NATIVE_ID", "NATIVE_MARKER", "VEC_AMALGAMATION_SHA256"])
+        version = json.loads((tree / "node_modules" / "sqlite-vec" / "package.json").read_text())["version"]
+        vec = tree / "node_modules" / c["VEC_PKG"]
+        vec.mkdir(parents=True, exist_ok=True)
+        (vec / "vec0.so").write_bytes(b"fake android vec0\n")
+        (vec / "package.json").write_text(json.dumps({"name": c["VEC_PKG"], "version": version}) + "\n")
+        (vec / c["NATIVE_MARKER"]).write_text(json.dumps({
+            "patch": c["VEC_NATIVE_ID"],
+            "sqliteVecVersion": version,
+            "amalgamationSha256": c["VEC_AMALGAMATION_SHA256"][version],
+            "vec0Sha256": sha256_file(vec / "vec0.so"),
+        }, indent=2), encoding="utf-8")
 
     def _make_native_addon(self, tree: Path) -> None:
         """Fake an already-relinked fs-safe native addon, so the patcher never tries to build one."""

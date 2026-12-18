@@ -1,6 +1,8 @@
 """The vendored patcher: integrity, and its real behaviour against the fake package."""
 
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +59,18 @@ class PatcherBehaviourTest(unittest.TestCase):
         self.assertEqual(report.returncode, CHECK_APPLIED, report.stdout + report.stderr)
         self.assertEqual(report.needed, [])
         self.assertTrue(any(self.backups.iterdir()), "pristine originals were not backed up")
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_patched_modules_still_parse(self):
+        applied = run_patcher(self.fp.dist, check=False, backup_dir=self.backups, env=self.fp.env())
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        roots = (self.fp.dist, self.fp.package_dir / "node_modules")
+        modules = sorted(p for root in roots for p in root.rglob("*") if p.suffix in (".js", ".mjs", ".cjs"))
+        self.assertTrue(modules)
+        for module in modules:
+            with self.subTest(module=module.relative_to(self.fp.package_dir)):
+                check = subprocess.run(["node", "--check", str(module)], capture_output=True, text=True)
+                self.assertEqual(check.returncode, 0, check.stderr)
 
     def test_second_apply_changes_nothing(self):
         run_patcher(self.fp.dist, check=False, backup_dir=self.backups, env=self.fp.env())

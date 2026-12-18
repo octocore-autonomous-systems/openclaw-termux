@@ -41,6 +41,49 @@
 # lifecycle: `openclaw gateway restart` restarts through runit (sv restart) on
 # Android instead of signalling a "foreground" owner it cannot verify.
 #
+# backup (minified dists only): `openclaw backup create` publishes its archive
+# with a link-required strategy; on Android a refused link(2) retries with the
+# native renameat2(RENAME_NOREPLACE) publication, which is atomic and no-clobber.
+#
+# pidns (minified dists only): process-namespace identity (gateway lock payloads,
+# state-lease owners, doctor's sqlite-maintenance lease) maps android to linux and
+# reads /proc/self/ns/pid. Android kernels have no CONFIG_PID_NS, so the link is
+# absent (ENOENT), the identity is null and doctor --fix refuses its own lease
+# ("holder <pid> at unknown host"). On android/ENOENT the read returns the initial
+# PID namespace (PROC_PID_INIT_INO, pid:[4026531836]), which is what every process
+# on such a kernel shares.
+#
+# vtab (minified dists only): the state-upgrade generic copy (the fallback when
+# the startup migration chain fails) introspects every table with table_xinfo,
+# including sqlite-vec virtual tables, and fails with "no such module: vec0"; on
+# Android it skips the column read for virtual tables, as upstream does for shadow
+# tables (their columns are never used; the memory index is rebuilt later).
+#
+# preserve (minified dists only): after a successful startup migration chain the
+# swap keeps each replaced file as <file>.pre-<version> by hard link; Android
+# denies link(2) (EACCES) and the swap aborts on every restart. On Android an
+# EACCES link becomes an exclusive, fsynced copy renamed into the .pre name.
+#
+# sqlite-vec (minified dists only): vecload maps android to linux in the dist
+# resolver (PLATFORM_VARIANTS) and in node_modules/sqlite-vec/index.{cjs,mjs};
+# vecnative builds vec0 from the checksum-pinned amalgamation of the installed
+# sqlite-vec version with Termux clang, records its SHA-256, smoke-tests it
+# (vec_version and a vec0 KNN query through node:sqlite) and installs it as
+# sqlite-vec-linux-arm64/vec0.so. Needs clang and libsqlite headers.
+#
+# Dist styles: 2026.10.x ships readable bundles (rolldown "//#region" markers,
+# tab-indented), 2026.11.x ships minified chunks ("//!" markers, template-literal
+# strings, renamed locals) plus fs-safe 0.27. Every patch has an anchor for each
+# style; the readable-dist anchors and their output are unchanged from runit v2.
+# Where upstream already handles Android (fs-safe 0.27: EACCES link fallback,
+# android-system owner, 0771 ancestors; 2026.11: /proc identity on android,
+# birthtime), the file is reported as "upstream" and left untouched, but its
+# upstream form is still verified so a regression fails closed.
+# Minified service registries get runit v3: the adapter's readCommand also
+# returns `environment` from the run script's literal `export KEY=VALUE` lines.
+#
+# Status lines: "<patch> needed|applied|upstream <file relative to dist/>".
+#
 # Fail-closed: an absent or repeated anchor aborts before anything is written.
 # Atomic: each file is written to a temporary sibling, syntax-checked with
 # `node --check`, and only then renamed over the original.
@@ -94,12 +137,19 @@ backup_dir_arg = sys.argv[3]
 prefix = sys.argv[4]
 
 PATCH_ID = "openclaw-patch-android:runit v2"
+PATCH_ID_V3 = "openclaw-patch-android:runit v3"
 REGISTRY_DECL = "const GATEWAY_SERVICE_REGISTRY = {"
+REGISTRY_DECL_MIN = "const GATEWAY_SERVICE_REGISTRY={"
 SERVICE_REGION = "//#region src/daemon/service.ts\n"
+SERVICE_REGION_MIN = "//!src/daemon/service.ts\n"
 DASH_ANCHOR = "if (!options.noOpen) {"
 DASH_LINE = 'if (process.env.TERMUX_VERSION || process.platform === "android") options.noOpen = true;'
 DASH_DETECT = re.compile(r'TERMUX_VERSION[^\n]*process\.platform === "android"[^\n]*options\.noOpen = true')
+DASH_ID = "openclaw-patch-android:dashboard v1"
+DASH_MIN_RE = re.compile(r'if\(!([\w$]+)\.noOpen\)\{')
+DASH_DETECT_MIN = re.compile(r'TERMUX_VERSION\|\|process\.platform==="android"\)[\w$]+\.noOpen=true;')
 SPAWN_IMPORT = 'import { spawnSync as _ocAndroidSpawnSync } from "node:child_process";\n'
+FS_IMPORT_MIN_RE = re.compile(r'(?:^|;)import fs from ?"node:fs";', re.M)
 # fs-safe publishes no-replace files with link(2), which Android's app SELinux
 # policy denies with EACCES (upstream only falls back on EPERM/EXDEV/ENOTSUP).
 FSSAFE_ID = "openclaw-patch-android:fs-safe-link v1"
@@ -127,6 +177,31 @@ FSSAFE_NORM_RE = re.compile(r'(code === "EOPNOTSUPP" \|\|\s*code === "EPERM")\)'
 FSSAFE_NORM_DONE_RE = re.compile(r'code === "EOPNOTSUPP" \|\|\s*code === "EPERM" \|\| code === "EACCES"\)')
 FS_IMPORT_RE = re.compile(r'^import fs from "node:fs";$', re.M)
 LEGACY_MARKERS = ("_runSv(", "_stageRunitService", "injected by openclaw-patch-android) ──")
+# fs-safe 0.27 publishes through an O_EXCL placeholder + rename when link(2) fails
+# with a hard-link fallback code (EACCES included); that replaces the "link" edit.
+FSSAFE_LINK_UPSTREAM_RE = re.compile(
+    r'try\s*\{\s*[\w$]+\.linkSync\(\s*[\w$]+\s*,\s*[\w$]+\s*\)\s*;?\s*\}\s*catch\s*\(\s*([\w$]+)\s*\)\s*\{\s*'
+    r'if\s*\(\s*!\s*isHardlinkFallbackError\(\s*\1\s*\)\s*\)\s*throw\s+\1\s*;?\s*publishThroughPlaceholder\(')
+HARDLINK_FN_RE = re.compile(r'function isHardlinkFallbackError\(\s*([\w$]+)\s*\)\s*\{\s*return\s+([\w$]+)\.has\(')
+SET_DEF_TMPL = r'(?<![\w$.]){}\s*=\s*(?:/\*\s*@__PURE__\s*\*/\s*)?new Set\(\[([^\]]*)\]\)'
+# Multi-line (bundled) form of the native-copy fallback set; only edited in fs-safe 0.27 era trees.
+FSSAFE_COPY_ID = "openclaw-patch-android:fs-safe-copy-codes v1"
+FSSAFE_COPY_SET_RE = re.compile(r'(NATIVE_COPY_FALLBACK_CODES\s*=\s*(?:/\*\s*@__PURE__\s*\*/\s*)?new Set\(\[)(\s*)"EINVAL"')
+# fs-safe 0.27 calls copyFileExclusive through a capability-selected binding (and minified
+# chunks shadow the parent fd inside the catch), so map "auto" to "never" at the call site.
+FSSAFE_CLONE2_ID = "openclaw-patch-android:fs-safe-clone v2"
+FSSAFE_CLONE_CALL_RE = re.compile(r'(return\s+await\s+([\w$]+)\.copyFileExclusive\(\s*([\w$]+)\.handle\.fd\s*,\s*[\w$]+\s*,'
+                                  r'\s*[\w$]+\s*,\s*)(\3\.clone)(\s*,)')
+# Package-level: set when any fs-safe copy carries the 0.27 upstream link fallback.
+FSSAFE_ERA = {"upstream_link": False}
+
+# Cheap prefilter: a file can only hold an anchor if it contains one of these.
+KEYWORDS = ("GATEWAY_SERVICE_REGISTRY", "noOpen", "linkSync", "HARDLINK_FALLBACK_CODES", "NATIVE_COPY_FALLBACK_CODES",
+            "isHardlinkFallbackError", "ENOTSUP", "EOPNOTSUPP", "copyFileExclusive", "isMusl", "targetFor(",
+            "getProcessStartTime", "moveMigrationArtifact", "birthtime", "classifyTempWorkspaceOwner",
+            "privateDirectory", "writableByOtherUsers", "ownerCanReplaceChild", "SQLite staging ancestor",
+            "restartOwnedProcess", "publishPreparedBackupArchive", "/proc/self/ns/pid", "PLATFORM_VARIANTS",
+            "function readTables(", "function preserve(", "openclaw-patch-android")
 
 
 class PatchError(Exception):
@@ -154,9 +229,19 @@ def walk_dist():
                     yield path
 
 
+_TEXT = {}
+
+
 def read(path):
+    """File text, read once; files without any anchor keyword read as ""."""
+    try:
+        return _TEXT[path]
+    except KeyError:
+        pass
     with open(path, encoding="utf-8") as f:
-        return f.read()
+        text = f.read()
+    _TEXT[path] = text if any(k in text for k in KEYWORDS) else ""
+    return _TEXT[path]
 
 
 def discover():
@@ -166,9 +251,9 @@ def discover():
             text = read(path)
         except (UnicodeDecodeError, OSError):
             continue
-        if REGISTRY_DECL in text:
+        if REGISTRY_DECL in text or REGISTRY_DECL_MIN in text:
             svc.append(path)
-        if DASH_ANCHOR in text or DASH_DETECT.search(text):
+        if DASH_ANCHOR in text or DASH_DETECT.search(text) or DASH_MIN_RE.search(text) or DASH_DETECT_MIN.search(text):
             dash.append(path)
     return svc, dash
 
@@ -183,25 +268,63 @@ def fssafe_roots():
                 yield os.path.join(root, name)
 
 
+def fssafe_link_matches(text):
+    """Legacy bare linkSync publications, excluding the fs-safe 0.27 guarded fallback form."""
+    guarded = [m.span() for m in FSSAFE_LINK_UPSTREAM_RE.finditer(text)]
+    return [m for m in FSSAFE_LINK_RE.finditer(text) if not any(s <= m.start() < e for s, e in guarded)]
+
+
+def fssafe_clone_calls(text):
+    """copyFileExclusive call sites of the 0.27 form (binding other than the legacy `native`)."""
+    return [m for m in FSSAFE_CLONE_CALL_RE.finditer(text) if m.group(2) != "native"]
+
+
+def fssafe_copy_sets(text):
+    """Bundled NATIVE_COPY sets still lacking EACCES (0.27 era only; legacy literal excluded)."""
+    if not FSSAFE_ERA["upstream_link"]:
+        return []
+    return [m for m in FSSAFE_COPY_SET_RE.finditer(text) if not text.startswith(FSSAFE_COPY_OLD, m.start() - len("const "))]
+
+
+def check_hardlink_sets(path, text):
+    """0.27 era: every isHardlinkFallbackError set must already admit EACCES (fail closed)."""
+    if not FSSAFE_ERA["upstream_link"]:
+        return
+    for m in HARDLINK_FN_RE.finditer(text):
+        d = re.search(SET_DEF_TMPL.format(re.escape(m.group(2))), text)
+        if d and "EACCES" not in d.group(1) and FSSAFE_SET_OLD not in text:
+            raise PatchError(f"hard-link fallback set {m.group(2)} lacks EACCES in {os.path.relpath(path, dist)}")
+
+
 def discover_fssafe():
     found = []
+    candidates = []
     for path in fssafe_roots():
         try:
             text = read(path)
         except (UnicodeDecodeError, OSError):
             continue
+        candidates.append((path, text))
+        if FSSAFE_LINK_UPSTREAM_RE.search(text):
+            FSSAFE_ERA["upstream_link"] = True
+    for path, text in candidates:
         if (FSSAFE_ID in text or FSSAFE_LINK_RE.search(text) or FSSAFE_SET_OLD in text or FSSAFE_COPY_OLD in text
                 or FSSAFE_CLONE_ID in text or FSSAFE_CLONE_RE.search(text)
-                or FSSAFE_SET_NEW in text or FSSAFE_NORM_RE.search(text) or FSSAFE_NORM_DONE_RE.search(text)):
+                or FSSAFE_SET_NEW in text or FSSAFE_NORM_RE.search(text) or FSSAFE_NORM_DONE_RE.search(text)
+                or FSSAFE_LINK_UPSTREAM_RE.search(text) or FSSAFE_CLONE2_ID in text or FSSAFE_COPY_ID in text
+                or FSSAFE_COPY_NEW in text
+                or fssafe_clone_calls(text) or fssafe_copy_sets(text)):
             found.append(path)
-    if not any(FSSAFE_LINK_RE.search(read(p)) or FSSAFE_ID in read(p) for p in found):
+        check_hardlink_sets(path, text)
+    if not any(fssafe_link_matches(read(p)) or FSSAFE_ID in read(p) or FSSAFE_LINK_UPSTREAM_RE.search(read(p))
+               for p in found):
         raise PatchError("fs-safe publishCopyStage link anchor not found")
     return found
 
 
-def fssafe_state(text):
+def fssafe_pending(text):
     pending = []
-    link = len(FSSAFE_LINK_RE.findall(text))
+    link = len(fssafe_link_matches(text))
     if link > 1:
         raise PatchError(f"fs-safe link anchor occurs {link} times")
     if link == 1 and FSSAFE_ID not in text:
@@ -214,27 +337,58 @@ def fssafe_state(text):
         if text.count(FSSAFE_COPY_OLD) != 1:
             raise PatchError("NATIVE_COPY_FALLBACK_CODES occurs more than once")
         pending.append("copy-codes")
+    copy_sets = len(fssafe_copy_sets(text))
+    if copy_sets > 1:
+        raise PatchError(f"bundled NATIVE_COPY_FALLBACK_CODES occurs {copy_sets} times")
+    if copy_sets == 1:
+        pending.append("copy-codes")
+    calls = len(fssafe_clone_calls(text))
+    if calls > 1:
+        raise PatchError(f"native copyFileExclusive call occurs {calls} times")
+    if calls == 1:
+        pending.append("clone")
     clone = len(FSSAFE_CLONE_RE.findall(text))
-    if clone > 1:
+    if clone > 1 and not calls and FSSAFE_CLONE2_ID not in text:
         raise PatchError(f"native copy ENOTSUP anchor occurs {clone} times")
-    if clone == 1 and FSSAFE_CLONE_ID not in text:
+    if clone == 1 and FSSAFE_CLONE_ID not in text and not calls and FSSAFE_CLONE2_ID not in text:
         pending.append("clone")
     norm = len(FSSAFE_NORM_RE.findall(text))
     if norm > 1:
         raise PatchError(f"normalizeLinkError anchor occurs {norm} times")
     if norm == 1:
         pending.append("normalize")
-    return "needed" if pending else "applied"
+    return pending
+
+
+def fssafe_state(text):
+    if fssafe_pending(text):
+        return "needed"
+    ours = (FSSAFE_ID, FSSAFE_CLONE_ID, FSSAFE_CLONE2_ID, FSSAFE_COPY_ID, FSSAFE_COPY_NEW)
+    if (any(marker in text for marker in ours) or FSSAFE_NORM_DONE_RE.search(text)
+            or (FSSAFE_SET_NEW in text and not FSSAFE_ERA["upstream_link"])):
+        return "applied"
+    return "upstream" if FSSAFE_ERA["upstream_link"] else "applied"
 
 
 def patch_fssafe(text):
-    text = FSSAFE_LINK_RE.sub(lambda m: m.group(1) + FSSAFE_LINK_FALLBACK, text, count=1)
+    links = fssafe_link_matches(text)
+    if links and FSSAFE_ID not in text:
+        m = links[0]
+        text = text[:m.start()] + m.group(1) + FSSAFE_LINK_FALLBACK + text[m.end():]
     text = text.replace(FSSAFE_SET_OLD, FSSAFE_SET_NEW, 1)
     text = text.replace(FSSAFE_COPY_OLD, FSSAFE_COPY_NEW, 1)
-    if FSSAFE_CLONE_ID not in text:
+    for m in fssafe_copy_sets(text)[:1]:
+        text = (text[:m.start()] + m.group(1) + m.group(2) + f'/* {FSSAFE_COPY_ID} */ "EACCES",' + m.group(2)
+                + '"EINVAL"' + text[m.end():])
+    calls = fssafe_clone_calls(text)
+    if calls:
+        m, inp = calls[0], calls[0].group(3)
+        text = (text[:m.start()] + m.group(1) + f'(process.platform === "android" && {inp}.clone === "auto"'
+                f' ? "never" : {inp}.clone /* {FSSAFE_CLONE2_ID} */)' + m.group(5) + text[m.end():])
+    elif FSSAFE_CLONE_ID not in text and FSSAFE_CLONE2_ID not in text:
         text = FSSAFE_CLONE_RE.sub(lambda m: m.group(1) + FSSAFE_CLONE_LINE + "\n" + m.group(0), text, count=1)
     text = FSSAFE_NORM_RE.sub(r'\1 || code === "EACCES")', text, count=1)
-    if fssafe_state(text) != "applied":
+    if fssafe_pending(text):
         raise PatchError("fs-safe post-patch verification failed")
     return text
 
@@ -431,22 +585,41 @@ def install_native(stage, backup_dir):
     shutil.rmtree(stage, ignore_errors=True)
 
 
+# fs-safe 0.27 computes `musl` first: `const musl = isMusl(); selectedTarget = targetFor(process.platform, process.arch, musl)`.
+LOADER2_RE = re.compile(r"targetFor\(process\.platform,(\s*)process\.arch,(\s*)([\w$]+)\)")
+LOADER2_NEW = ('targetFor(process.platform === "android" ? "linux" : process.platform,\\1process.arch,'
+               '\\2process.platform === "android" || \\3) /* ' + NATIVE_ID + ' */')
+
+
+def loader2_matches(text):
+    found = []
+    for m in LOADER2_RE.finditer(text):
+        window = text[max(0, m.start() - 240):m.start()]
+        if not re.search(r"(?:const|let|var)\s+" + re.escape(m.group(3)) + r"\s*=\s*isMusl(?:\$\d+)?\(\)", window):
+            raise PatchError(f"fs-safe native loader passes {m.group(3)!r}, not an isMusl() result, to targetFor")
+        found.append(m)
+    return found
+
+
 def discover_loader():
-    found = [p for p in fssafe_roots() if (lambda t: LOADER_RE.search(t) or NATIVE_ID in t)(read(p))]
+    found = [p for p in fssafe_roots() if (lambda t: LOADER_RE.search(t) or LOADER2_RE.search(t) or NATIVE_ID in t)(read(p))]
     if not any("fs-safe" in p for p in found):
         raise PatchError("fs-safe native loader anchor not found")
     return found
 
 
 def loader_state(text):
-    count = len(LOADER_RE.findall(text))
+    count = len(LOADER_RE.findall(text)) + len(loader2_matches(text))
     if count > 1:
         raise PatchError(f"native loader anchor occurs {count} times")
     return "needed" if count == 1 else "applied"
 
 
 def patch_loader(text):
-    text = LOADER_RE.sub(LOADER_NEW, text, count=1)
+    if LOADER_RE.search(text):
+        text = LOADER_RE.sub(LOADER_NEW, text, count=1)
+    else:
+        text = LOADER2_RE.sub(LOADER2_NEW, text, count=1)
     if loader_state(text) != "applied" or NATIVE_ID not in text:
         raise PatchError("native loader post-patch verification failed")
     return text
@@ -459,10 +632,23 @@ PROC_DONE_RE = re.compile(r'function getProcessStartTime\(\w+\)\s*\{\s*if\s*\(!i
                           r'\(process\.platform !== "linux" && process\.platform !== "android"\)\)')
 
 
+# 2026.11 delegates to readLinuxProcessStat(), gated by hasLinuxProcfs() which admits android.
+PROC_UPSTREAM_RE = re.compile(r'function getProcessStartTime\(([\w$]+)\)\s*\{\s*return\s+readLinuxProcessStat\(\1\)\?\.startedAt\s*\?\?\s*null;?\s*\}')
+PROCFS_ANDROID_RE = re.compile(r'function hasLinuxProcfs\(\)\s*\{\s*return\s+process\.platform\s*===\s*(["`])linux\1\s*\|\|'
+                               r'\s*process\.platform\s*===\s*(["`])android\2\s*;?\s*\}')
+PROC_DEF = "function getProcessStartTime("
+
+
 def discover_proc():
-    found = [p for p in walk_dist() if (lambda t: PROC_RE.search(t) or PROC_DONE_RE.search(t))(read(p))]
+    found = [p for p in walk_dist()
+             if (lambda t: PROC_RE.search(t) or PROC_DONE_RE.search(t) or PROC_UPSTREAM_RE.search(t))(read(p))]
     if not found:
         raise PatchError("getProcessStartTime /proc anchor not found")
+    for p in walk_dist():
+        t = read(p)
+        known = len(PROC_RE.findall(t)) + len(PROC_DONE_RE.findall(t)) + len(PROC_UPSTREAM_RE.findall(t))
+        if t.count(PROC_DEF) != known:
+            raise PatchError(f"unrecognized getProcessStartTime definition in {os.path.relpath(p, dist)}")
     return found
 
 
@@ -470,6 +656,10 @@ def proc_state(text):
     count = len(PROC_RE.findall(text))
     if count > 1:
         raise PatchError(f"getProcessStartTime anchor occurs {count} times")
+    if count == 0 and not PROC_DONE_RE.search(text) and PROC_UPSTREAM_RE.search(text):
+        if not PROCFS_ANDROID_RE.search(text):
+            raise PatchError("getProcessStartTime uses hasLinuxProcfs(), which does not admit android here")
+        return "upstream"
     return "needed" if count == 1 else "applied"
 
 
@@ -521,23 +711,87 @@ MOVE_REPLACEMENT = MOVE_HELPER + MOVE_ANCHOR + (
     '\tif (process.platform === "android") return await _ocAndroidMoveMigrationArtifact(sourcePath, targetPath, expected, onPublished, publishSourceRemoval);\n')
 
 
+# 2026.11 (minified): moveMigrationArtifact(e,t,n,r,i,a) gained an identity cache that
+# readMigrationArtifactIdentity(path, links = 1n, fingerprint, cache) consumes.
+MOVE_ID_V2 = "openclaw-patch-android:migration-move v2"
+MOVE_MIN_RE = re.compile(r"async function moveMigrationArtifact\(([\w$]+),([\w$]+),([\w$]+),([\w$]+),([\w$]+),([\w$]+)\)\{")
+MOVE_READ_ID_MIN_RE = re.compile(r"function readMigrationArtifactIdentity\([\w$]+,[\w$]+=1n,[\w$]+,[\w$]+\)\{")
+MOVE_HELPER_V2 = """/** __ID__: Android denies link(2), so archive by exclusive same-directory-tree rename. */
+async function _ocAndroidMoveMigrationArtifact(sourcePath, targetPath, expected, onPublished, publishSourceRemoval, identityCache) {
+\tconst readIdentity = (file) => readMigrationArtifactIdentity(file, 1n, void 0, identityCache);
+\tconst sourceStat = fs.lstatSync(sourcePath, { bigint: true, throwIfNoEntry: false });
+\tconst targetStat = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+\tif (targetStat && sourceStat) throw new Error("artifact publication target already exists");
+\tlet moved = Boolean(targetStat);
+\tif (!moved && !sameMigrationArtifact(readIdentity(sourcePath), expected)) throw new Error("artifact changed before publication");
+\tconst removeSource = () => {
+\t\tif (!moved) {
+\t\t\tif (!sameMigrationArtifact(readIdentity(sourcePath), expected)) throw new Error("artifact changed before publication");
+\t\t\tif (fs.lstatSync(targetPath, { throwIfNoEntry: false })) throw new Error("artifact publication target already exists");
+\t\t\tfs.renameSync(sourcePath, targetPath);
+\t\t\tmoved = true;
+\t\t}
+\t\ttry {
+\t\t\tonPublished?.();
+\t\t} catch (error) {
+\t\t\tif (!fs.lstatSync(sourcePath, { throwIfNoEntry: false })) fs.renameSync(targetPath, sourcePath);
+\t\t\tmoved = false;
+\t\t\tthrow error;
+\t\t}
+\t};
+\tconst retainSource = () => {
+\t\tif (moved) throw new Error("Cannot discard a recovery publication created by an earlier run.");
+\t};
+\tif (publishSourceRemoval) publishSourceRemoval(removeSource, retainSource);
+\telse removeSource();
+\tif (!moved) return;
+\trequireDirectorySync(await syncDirectory(path.dirname(targetPath)), "Recovery artifact publication");
+\trequireDirectorySync(await syncDirectory(path.dirname(sourcePath)), "Recovery artifact source");
+\tif (!sameMigrationArtifact(readIdentity(targetPath), expected)) throw new Error("artifact changed during publication");
+}
+""".replace("__ID__", MOVE_ID_V2)
+
+
 def discover_move():
-    return [p for p in walk_dist() if (lambda t: MOVE_ANCHOR in t or MOVE_ID in t)(read(p))]
+    found = [p for p in walk_dist() if (lambda t: MOVE_ANCHOR in t or MOVE_ID in t or MOVE_ID_V2 in t or MOVE_MIN_RE.search(t))(read(p))]
+    if not found:
+        raise PatchError("moveMigrationArtifact anchor not found")
+    return found
 
 
 def move_state(text):
-    if MOVE_ID in text:
+    if MOVE_ID in text or MOVE_ID_V2 in text:
         return "applied"
-    if text.count(MOVE_ANCHOR) != 1:
+    if MOVE_ANCHOR in text or not MOVE_MIN_RE.search(text):
+        if text.count(MOVE_ANCHOR) != 1:
+            raise PatchError("moveMigrationArtifact anchor must occur exactly once")
+        for name in ("function sameMigrationArtifact(", "function readMigrationArtifactIdentity(", "requireDirectorySync(", "syncDirectory("):
+            if name not in text:
+                raise PatchError(f"moveMigrationArtifact helper {name} not in scope")
+        return "needed"
+    if len(MOVE_MIN_RE.findall(text)) != 1:
         raise PatchError("moveMigrationArtifact anchor must occur exactly once")
-    for name in ("function sameMigrationArtifact(", "function readMigrationArtifactIdentity(", "requireDirectorySync(", "syncDirectory("):
+    if not MOVE_READ_ID_MIN_RE.search(text):
+        raise PatchError("readMigrationArtifactIdentity(path, links = 1n, fingerprint, cache) signature not found")
+    for name in ("function sameMigrationArtifact(", "requireDirectorySync(", "syncDirectory("):
         if name not in text:
             raise PatchError(f"moveMigrationArtifact helper {name} not in scope")
+    for module, binding in (("node:fs", "fs"), ("node:path", "path")):
+        if not re.search(r'(?:^|;)import ' + binding + r' from ?"' + module + '";', text, re.M):
+            raise PatchError(f"default import {binding} of {module} not in scope for moveMigrationArtifact")
     return "needed"
 
 
 def patch_move(text):
-    text = text.replace(MOVE_ANCHOR, MOVE_REPLACEMENT, 1)
+    if MOVE_ANCHOR in text:
+        text = text.replace(MOVE_ANCHOR, MOVE_REPLACEMENT, 1)
+    else:
+        m = MOVE_MIN_RE.search(text)
+        if text[:m.start()].rstrip()[-1:] not in ("}", ";", ""):
+            raise PatchError("moveMigrationArtifact is not at a statement boundary")
+        dispatch = ('if(process.platform==="android")return await _ocAndroidMoveMigrationArtifact('
+                    + ",".join(m.groups()) + ");")
+        text = text[:m.start()] + "\n" + MOVE_HELPER_V2 + m.group(0) + dispatch + text[m.end():]
     if move_state(text) != "applied":
         raise PatchError("moveMigrationArtifact post-patch verification failed")
     return text
@@ -548,8 +802,23 @@ BIRTH_OLD = 'useDatabaseBirthtime = process.platform !== "linux";'
 BIRTH_NEW = 'useDatabaseBirthtime = process.platform !== "linux" && process.platform !== "android";'
 
 
+# Minified chunks rename the flag: `const Ce=process.platform!==\`linux\`...;function readDatabaseIdentityBirthtime(e){return Ce?e.birthtimeNs.toString():\`0\`}`.
+BIRTH_ID = "openclaw-patch-android:birthtime v1"
+BIRTH_USE_RE = re.compile(r"return\s*([\w$]+)\s*\?\s*[\w$]+\.birthtimeNs\.toString\(\)")
+BIRTH_GATE_TMPL = r'(?<![\w$.]){}\s*=\s*process\.platform\s*!==\s*(["`])linux\1(\s*&&\s*process\.platform\s*!==\s*["`]android["`])?'
+
+
+def birth_gates(text):
+    """(match, has_android) for each locally defined birthtime gate."""
+    gates = []
+    for name in dict.fromkeys(m.group(1) for m in BIRTH_USE_RE.finditer(text)):
+        for d in re.finditer(BIRTH_GATE_TMPL.format(re.escape(name)), text):
+            gates.append((d, bool(d.group(2))))
+    return gates
+
+
 def discover_birth():
-    found = [p for p in walk_dist() if (lambda t: BIRTH_OLD in t or BIRTH_NEW in t)(read(p))]
+    found = [p for p in walk_dist() if (lambda t: BIRTH_OLD in t or BIRTH_NEW in t or birth_gates(t))(read(p))]
     if not found:
         raise PatchError("useDatabaseBirthtime anchor not found")
     return found
@@ -559,12 +828,23 @@ def birth_state(text):
     count = text.count(BIRTH_OLD)
     if count > 1:
         raise PatchError(f"useDatabaseBirthtime anchor occurs {count} times")
-    return "needed" if count == 1 else "applied"
+    if count == 1:
+        return "needed"
+    if BIRTH_NEW in text or BIRTH_ID in text:
+        return "applied" if all(android for _, android in birth_gates(text)) else "needed"
+    gates = birth_gates(text)
+    if not gates:
+        return "applied"
+    return "upstream" if all(android for _, android in gates) else "needed"
 
 
 def patch_birth(text):
-    text = text.replace(BIRTH_OLD, BIRTH_NEW, 1)
-    if birth_state(text) != "applied":
+    if BIRTH_OLD in text:
+        text = text.replace(BIRTH_OLD, BIRTH_NEW, 1)
+    for d, android in reversed(birth_gates(text)):
+        if not android:
+            text = text[:d.end()] + f'&&process.platform!=="android"/* {BIRTH_ID} */' + text[d.end():]
+    if birth_state(text) not in ("applied", "upstream") or (BIRTH_NEW not in text and BIRTH_ID not in text):
         raise PatchError("useDatabaseBirthtime post-patch verification failed")
     return text
 
@@ -575,15 +855,22 @@ OWNER_NEW = ('if (stat.uid === 0 || stat.uid === 0n || process.platform === "and
              ' && (stat.uid === 1000 || stat.uid === 1000n))')
 
 
+# fs-safe 0.27 classifies Android's system uid itself ("android-system").
+OWNER_UPSTREAM_RE = re.compile(r'process\.platform\s*===\s*(["`])android\1\s*&&\s*\(\s*([\w$]+)\.uid\s*===\s*(?:1000|1e3)\s*\|\|'
+                               r'\s*\2\.uid\s*===\s*1000n\s*\)\s*\)\s*return\s*(["`])android-system\3')
+
+
 def discover_owner():
     found = [p for p in fssafe_roots() if (lambda t: "function classifyTempWorkspaceOwner" in t
-                                            and (OWNER_OLD in t or OWNER_NEW in t))(read(p))]
+                                            and (OWNER_OLD in t or OWNER_NEW in t or OWNER_UPSTREAM_RE.search(t)))(read(p))]
     if not found:
         raise PatchError("classifyTempWorkspaceOwner anchor not found")
     return found
 
 
 def owner_state(text):
+    if OWNER_NEW not in text and OWNER_UPSTREAM_RE.search(text):
+        return "upstream"
     count = text.count(OWNER_OLD)
     if count > 1:
         raise PatchError(f"temp owner anchor occurs {count} times")
@@ -613,25 +900,56 @@ ANCESTOR_EDITS = (
 )
 
 
+# fs-safe 0.27 narrows the ancestor write mask itself for trusted Android groups.
+ANCESTOR_E1_UPSTREAM_RE = re.compile(r'hasTrustedAndroidTempAncestorGroup\(\s*[\w$]+\s*,\s*[\w$]+\s*,\s*[\w$]+\s*\)\s*\?\s*(?:0o002|2)\s*:\s*(?:0o022|18)\b')
+# Minified SQLite staging ancestor check (OpenClaw's own code, not fs-safe).
+ANCESTOR_ID = "openclaw-patch-android:ancestor v1"
+ANCESTOR_MIN_RE = re.compile(r"const ([\w$]+)=\(([\w$]+)\.mode&18\)!==0;const ([\w$]+)=\2\.uid!==([\w$]+)&&\2\.uid!==0;"
+                             r"(?=.{0,400}?SQLite staging ancestor must not allow another user)", re.S)
+
+
+def ancestor_pending(text):
+    for old, _new in ANCESTOR_EDITS:
+        if text.count(old) > 1:
+            raise PatchError(f"ancestor anchor occurs more than once: {old[:40]}")
+    upstream_e1 = bool(ANCESTOR_E1_UPSTREAM_RE.search(text))
+    pending = [old for i, (old, _) in enumerate(ANCESTOR_EDITS) if old in text and not (i == 0 and upstream_e1)]
+    minified = ANCESTOR_MIN_RE.findall(text)
+    if len(minified) > 1:
+        raise PatchError("minified SQLite staging ancestor anchor occurs more than once")
+    return pending + (["sqlite-staging"] if minified else []), upstream_e1
+
+
 def discover_ancestor():
     found = [p for p in fssafe_roots()
-             if (lambda t: any(old in t or new in t for old, new in ANCESTOR_EDITS))(read(p))]
+             if (lambda t: any(old in t or new in t for old, new in ANCESTOR_EDITS) or ANCESTOR_ID in t
+                 or ANCESTOR_MIN_RE.search(t) or ANCESTOR_E1_UPSTREAM_RE.search(t))(read(p))]
     if len(found) < 2:
         raise PatchError("ancestor permission anchors not found")
     return found
 
 
 def ancestor_state(text):
-    for old, _new in ANCESTOR_EDITS:
-        if text.count(old) > 1:
-            raise PatchError(f"ancestor anchor occurs more than once: {old[:40]}")
-    return "needed" if any(old in text for old, _ in ANCESTOR_EDITS) else "applied"
+    pending, upstream_e1 = ancestor_pending(text)
+    if pending:
+        return "needed"
+    if not upstream_e1 or ANCESTOR_ID in text or any(new in text for _, new in ANCESTOR_EDITS):
+        return "applied"
+    return "upstream"
 
 
 def patch_ancestor(text):
-    for old, new in ANCESTOR_EDITS:
-        text = text.replace(old, new, 1)
-    if ancestor_state(text) != "applied":
+    _, upstream_e1 = ancestor_pending(text)
+    for i, (old, new) in enumerate(ANCESTOR_EDITS):
+        if not (i == 0 and upstream_e1):
+            text = text.replace(old, new, 1)
+
+    def minified(m):
+        w, s, o, uid = m.groups()
+        return (f"const {w}=({s}.mode&18)!==0&&!{ANDROID_GROUP_OK.format(s=s)};"
+                f"const {o}={s}.uid!=={uid}&&{s}.uid!==0&&!(process.platform===\"android\"&&{s}.uid===1000);/* {ANCESTOR_ID} */")
+    text = ANCESTOR_MIN_RE.sub(minified, text, count=1)
+    if ancestor_pending(text)[0]:
         raise PatchError("ancestor post-patch verification failed")
     return text
 
@@ -649,14 +967,54 @@ LIFE_WAIT_NEW = ('return process.platform === "win32" || process.platform === "a
                  ' ? Math.ceil(WINDOWS_POST_RESTART_HEALTH_TIMEOUT_MS / 500) : DEFAULT_RESTART_HEALTH_ATTEMPTS;')
 
 
+# Minified 2026.11: `restartOwnedProcess:t?void 0:async()=>{const e=readGatewayOwnerLease();if(!e||...)return null;`
+# inside runDaemonRestart(), whose service is `const r=resolveGatewayService();`.
+LIFE_MIN_RE = re.compile(r"const ([\w$]+)=readGatewayOwnerLease\(\);if\(!\1\|\|\1\.state===`dead`\|\|\1\.mode!==`foreground`\)return null;")
+LIFE_WAIT_MIN_RE = re.compile(r"function postRestartHealthAttempts\(\)\{return process\.platform===`win32`\?")
+LIFE_WAIT_MIN_DONE = 'function postRestartHealthAttempts(){return process.platform===`win32`||process.platform==="android"?'
+
+
+def life_min_service(text):
+    """(anchor match, service variable) for the minified owner check; fails closed on scope doubts."""
+    matches = list(LIFE_MIN_RE.finditer(text))
+    if len(matches) != 1:
+        raise PatchError(f"minified gateway restart owner check occurs {len(matches)} times")
+    m = matches[0]
+    if not text[:m.start()].endswith("async()=>{"):
+        raise PatchError("minified gateway restart owner check is not the start of an async arrow")
+    fn = text.rfind("async function runDaemonRestart(", 0, m.start())
+    if fn < 0:
+        raise PatchError("runDaemonRestart() not found before the restart owner check")
+    if js_function_body(text, fn)[1] < m.end():
+        raise PatchError("restart owner check is outside runDaemonRestart()")
+    decls = re.findall(r"const ([\w$]+)=resolveGatewayService\(\);", text[fn:m.start()])
+    if len(decls) != 1:
+        raise PatchError(f"expected one resolveGatewayService() binding in runDaemonRestart(), found {len(decls)}")
+    var = decls[0]
+    arrow = m.start() - 1
+    body = js_mask(text)[arrow:js_matching_brace_min(text, arrow) + 1]
+    if re.search(r"\b(?:const|let|var|function|class)\b[^;=]*?(?<![\w$.])" + re.escape(var) + r"(?![\w$])", body):
+        raise PatchError(f"restart owner arrow redeclares the service binding {var}")
+    return m, var
+
+
 def discover_life():
-    found = [p for p in walk_dist() if (lambda t: (LIFE_OLD in t or LIFE_ID in t) and "restartOwnedProcess" in t)(read(p))]
+    found = [p for p in walk_dist()
+             if (lambda t: (LIFE_OLD in t or LIFE_ID in t or LIFE_MIN_RE.search(t)) and "restartOwnedProcess" in t)(read(p))]
     if len(found) != 1:
         raise PatchError(f"expected one gateway restart owner check, found {len(found)}")
     return found
 
 
 def life_state(text):
+    if not (LIFE_OLD in text or LIFE_WAIT_OLD in text or LIFE_WAIT_NEW in text):
+        waits = len(LIFE_WAIT_MIN_RE.findall(text))
+        if waits + text.count(LIFE_WAIT_MIN_DONE) != 1:
+            raise PatchError("minified restart health window anchor must occur exactly once")
+        if LIFE_ID in text:
+            return "needed" if waits else "applied"
+        life_min_service(text)
+        return "needed"
     if LIFE_ID in text and LIFE_WAIT_OLD not in text:
         return "applied"
     if LIFE_WAIT_OLD in text and text.count(LIFE_WAIT_OLD) != 1:
@@ -669,11 +1027,427 @@ def life_state(text):
 
 
 def patch_life(text):
-    text = text.replace(LIFE_OLD, LIFE_NEW, 1)
-    text = text.replace(LIFE_WAIT_OLD, LIFE_WAIT_NEW, 1)
+    if LIFE_OLD in text or LIFE_WAIT_OLD in text or LIFE_WAIT_NEW in text:
+        text = text.replace(LIFE_OLD, LIFE_NEW, 1)
+        text = text.replace(LIFE_WAIT_OLD, LIFE_WAIT_NEW, 1)
+    else:
+        if LIFE_ID not in text:
+            m, var = life_min_service(text)
+            check = m.group(0)[:-len(")return null;")]
+            text = (text[:m.start()] + check + f'||process.platform==="android"&&await {var}.isLoaded({{env:process.env}})'
+                    f'.catch(()=>false))return null;/* {LIFE_ID} */' + text[m.end():])
+        text = LIFE_WAIT_MIN_RE.sub(lambda m: LIFE_WAIT_MIN_DONE, text, count=1)
     if life_state(text) != "applied":
         raise PatchError("gateway restart post-patch verification failed")
     return text
+
+
+# ── backup create publication (minified dists) ───────────────────────────────
+BACKUP_ID = "openclaw-patch-android:backup-publish v1"
+BACKUP_FN = "async function publishPreparedBackupArchive("
+BACKUP_CALL_RE = re.compile(r"const ([\w$]+)=await publishFileExclusive\(\{sourcePath:([\w$]+)\.archivePath,"
+                            r"targetPath:([\w$]+)\.canonicalOutputPath,expectedSourceIdentity:\2\.identity,"
+                            r"parentReceipt:\3\.parentReceipt,strategy:`link-required`,onSyncFailure:`preserve`\}\);")
+BACKUP_HELPER = """/** __ID__: Android denies linkat(2) (EACCES) to apps; publish by renameat2(RENAME_NOREPLACE) instead. */
+const _ocAndroidRenamedBackups = new WeakSet();
+async function _ocAndroidPublishBackupArchive(params, prepared) {
+\ttry {
+\t\treturn await publishFileExclusive(params);
+\t} catch (error) {
+\t\tif (process.platform !== "android" || !isHardlinkFallbackError(error) || getPublishFileExclusiveFailureDetails(error)) throw error;
+\t\tconst published = await publishFileExclusive({ ...params, strategy: "rename-noreplace" });
+\t\t_ocAndroidRenamedBackups.add(prepared);
+\t\treturn published;
+\t}
+}
+""".replace("__ID__", BACKUP_ID)
+
+
+def backup_anchor(text):
+    """(call match, prepared var, removal match) inside publishPreparedBackupArchive()."""
+    if text.count(BACKUP_FN) != 1:
+        raise PatchError("publishPreparedBackupArchive() must occur exactly once")
+    start = text.index(BACKUP_FN)
+    end = js_function_body(text, start)[1]
+    calls = [m for m in BACKUP_CALL_RE.finditer(text) if start < m.start() < end]
+    if len(calls) != 1 or len(BACKUP_CALL_RE.findall(text)) != 1:
+        raise PatchError("backup link-required publication anchor must occur exactly once")
+    var = calls[0].group(2)
+    removals = [m for m in re.finditer(r"if\(!removePreparedBackupArchive\(" + re.escape(var) + r"\)\)\{", text)
+                if calls[0].end() < m.start() < end]
+    if len(removals) != 1:
+        raise PatchError("backup staging removal anchor must occur exactly once after publication")
+    for name in ("publishFileExclusive", "isHardlinkFallbackError", "getPublishFileExclusiveFailureDetails"):
+        if not re.search(r"import\s*\{[^}]*?(?:\bas\s+|[{,]\s*)" + name + r"\s*[,}]", text):
+            raise PatchError(f"backup publication helper {name} is not imported")
+    return calls[0], var, removals[0]
+
+
+def discover_backup():
+    return [p for p in walk_dist() if (lambda t: BACKUP_FN in t and (BACKUP_ID in t or BACKUP_CALL_RE.search(t)))(read(p))]
+
+
+def backup_state(text):
+    if BACKUP_ID in text:
+        if BACKUP_CALL_RE.search(text):
+            raise PatchError("partial backup publication patch")
+        return "applied"
+    backup_anchor(text)
+    return "needed"
+
+
+def patch_backup(text):
+    call, var, removal = backup_anchor(text)
+    text = (text[:removal.start()] + f"if(!_ocAndroidRenamedBackups.has({var})&&!removePreparedBackupArchive({var})){{"
+            + text[removal.end():])
+    replaced = call.group(0).replace("await publishFileExclusive({", "await _ocAndroidPublishBackupArchive({", 1)
+    replaced = replaced[:-len("});")] + "}," + var + ");"
+    text = text[:call.start()] + replaced + text[call.end():]
+    fn = text.index(BACKUP_FN)
+    if text[:fn].rstrip()[-1:] not in ("}", ";", ""):
+        raise PatchError("publishPreparedBackupArchive() is not at a statement boundary")
+    text = text[:fn] + "\n" + BACKUP_HELPER + text[fn:]
+    if backup_state(text) != "applied":
+        raise PatchError("backup publication post-patch verification failed")
+    return text
+
+
+# ── PID namespace identity (minified dists only) ────────────────────────────
+# Process-namespace identity (gateway lock payloads, state-lease owners, the
+# sqlite-maintenance lease) maps android to linux and then reads
+# readlinkSync(`/proc/self/ns/pid`). Android kernels are built without
+# CONFIG_PID_NS, so that link does not exist (ENOENT): the identity becomes null,
+# every lease reads as held "at unknown host", and doctor --fix refuses its own
+# sqlite-maintenance lease. Without PID namespaces every process is in the
+# initial namespace, whose inode is the kernel constant PROC_PID_INIT_INO
+# (0xEFFFFFFC = 4026531836); the patch returns that value on android/ENOENT only.
+PIDNS_ID = "openclaw-patch-android:pid-namespace v1"
+# Minified chunks use template literals; the readable update/handoff bundles that
+# 2026.11 still ships use double quotes. The double-quoted form is only patched in
+# minified-style dists, so readable 2026.10.x output stays byte-identical.
+PIDNS_RE = re.compile(r"(?<![\w$.])((?:[\w$]+\.)?readlinkSync)\(([\"`])/proc/self/ns/pid\2\)")
+PIDNS_DONE_TMPL = ("((r)=>{{try{{return r({q}/proc/self/ns/pid{q})}}catch(e){{if(process.platform==={q}android{q}&&e?.code==={q}ENOENT{q})"
+                   "return{q}pid:[4026531836]{q};throw e}}}})(")
+PIDNS_DONE_RE = re.compile("(?:" + "|".join(re.escape(PIDNS_DONE_TMPL.format(q=q)) for q in "`\"") + ")"
+                           + r"(?:[\w$]+\.)?readlinkSync\)/\* " + re.escape(PIDNS_ID) + r" \*/")
+_MINIFIED = {}
+
+
+def minified_dist():
+    """2026.11.x style: the service registry chunk carries a //! source marker."""
+    if "v" not in _MINIFIED:
+        svc, _ = discover()
+        _MINIFIED["v"] = any(SERVICE_REGION_MIN in read(p) for p in svc)
+    return _MINIFIED["v"]
+
+
+def pidns_matches(text):
+    return [m for m in PIDNS_RE.finditer(text) if m.group(2) == "`" or minified_dist()]
+
+
+def discover_pidns():
+    return [p for p in walk_dist() if (lambda t: pidns_matches(t) or PIDNS_ID in t)(read(p))]
+
+
+def pidns_state(text):
+    pending = len(pidns_matches(text))
+    done = len(PIDNS_DONE_RE.findall(text))
+    if done != text.count(PIDNS_ID):
+        raise PatchError("malformed pid-namespace patch")
+    if pending and done:
+        raise PatchError("partial pid-namespace patch")
+    return "needed" if pending else "applied"
+
+
+def patch_pidns(text):
+    for m in reversed(pidns_matches(text)):
+        text = (text[:m.start()] + PIDNS_DONE_TMPL.format(q=m.group(2)) + m.group(1) + ")/* " + PIDNS_ID + " */"
+                + text[m.end():])
+    if pidns_state(text) != "applied" or PIDNS_ID not in text:
+        raise PatchError("pid-namespace post-patch verification failed")
+    return text
+
+
+# ── state-upgrade generic copy: virtual tables (minified dists only) ────────
+# When the 2026.11 startup state-upgrade chain fails, buildSqliteByCopy() rebuilds
+# each database on a plain node:sqlite connection. readTables() runs
+# PRAGMA main.table_xinfo on every table_list entry, virtual tables included, and
+# sqlite-vec virtual tables (memory_index_chunks_vec ... USING vec0) cannot be
+# introspected without the vec0 module: "no such module: vec0". The copy never
+# uses a virtual table's columns (virtual tables and their shadow tables are
+# skipped, the memory index is rebuilt later), so on Android the column read is
+# skipped for virtual tables exactly as upstream already does for shadow tables.
+VTAB_ID = "openclaw-patch-android:upgrade-copy-vtab v1"
+VTAB_FN = "function readTables("
+VTAB_RE = re.compile(r"const ([\w$]+)=([\w$]+)\.type===`shadow`\?\[\]:readSqliteRows\(([\w$]+),`PRAGMA main\.table_xinfo\(")
+VTAB_DONE_RE = re.compile(r"const ([\w$]+)=([\w$]+)\.type===`shadow`\|\|process\.platform===`android`&&\2\.type===`virtual`/\* "
+                          + re.escape(VTAB_ID) + r" \*/\?\[\]:readSqliteRows\(([\w$]+),`PRAGMA main\.table_xinfo\(")
+
+
+def vtab_anchor(text):
+    if text.count(VTAB_FN) != 1:
+        raise PatchError("state-upgrade readTables() must occur exactly once")
+    start = text.index(VTAB_FN)
+    end = js_function_body(text, start)[1]
+    found = [m for m in VTAB_RE.finditer(text) if start < m.start() < end]
+    if len(found) != 1 or len(VTAB_RE.findall(text)) != 1:
+        raise PatchError("readTables() shadow-table column anchor must occur exactly once")
+    if "PRAGMA main.table_list" not in text[start:end]:
+        raise PatchError("readTables() no longer enumerates PRAGMA main.table_list")
+    return found[0]
+
+
+def discover_vtab():
+    return [p for p in walk_dist() if (lambda t: VTAB_FN in t and (VTAB_ID in t or VTAB_RE.search(t)))(read(p))]
+
+
+def vtab_state(text):
+    if VTAB_ID in text:
+        if VTAB_RE.search(text) or len(VTAB_DONE_RE.findall(text)) != 1:
+            raise PatchError("partial or malformed upgrade-copy virtual-table patch")
+        return "applied"
+    vtab_anchor(text)
+    return "needed"
+
+
+def patch_vtab(text):
+    m = vtab_anchor(text)
+    new = (f"const {m.group(1)}={m.group(2)}.type===`shadow`||process.platform===`android`&&{m.group(2)}.type===`virtual`"
+           f"/* {VTAB_ID} */?[]:readSqliteRows({m.group(3)},`PRAGMA main.table_xinfo(")
+    text = text[:m.start()] + new + text[m.end():]
+    if vtab_state(text) != "applied":
+        raise PatchError("upgrade-copy virtual-table post-patch verification failed")
+    return text
+
+
+# ── state-upgrade swap: keep previous files without link(2) (minified dists only)
+# After a successful startup migration chain, applyPlan() keeps every replaced
+# live file as <file>.pre-<version> via preserve(), which hard-links it
+# (fs.linkSync). Android denies link(2) to apps (EACCES), so the swap aborts
+# ("Reason: EACCES: permission denied, link ... .pre-2026.11.10") and every
+# restart re-enters the same interrupted plan. On Android an EACCES link
+# becomes an exclusive copy to a temporary sibling (fsynced) renamed into the
+# .pre name, so an interrupted copy can never pass for a complete backup.
+PRESERVE_ID = "openclaw-patch-android:upgrade-preserve v1"
+PRESERVE_FN = "function preserve("
+PRESERVE_RE = re.compile(r"function preserve\(([\w$]+),([\w$]+)\)\{let ([\w$]+);try\{\3=fs\.lstatSync\(\1\)\}catch\{return\}"
+                         r"if\(fs\.existsSync\(\2\)\|\|isSymlinkAt\(\2\)\)return;if\(\3\.isSymbolicLink\(\)\)"
+                         r"fs\.symlinkSync\(fs\.readlinkSync\(\1\),\2\);else (fs\.linkSync\(\1,\2\))\}")
+
+
+def preserve_anchor(text):
+    found = PRESERVE_RE.findall(text)
+    if text.count(PRESERVE_FN) != 1 or len(found) != 1:
+        raise PatchError("state-upgrade preserve() link anchor must occur exactly once")
+    if "function fsyncPath(" not in text or not re.search(r'(?:^|;)import fs from ?"node:fs";', text, re.M):
+        raise PatchError("state-upgrade module lacks fsyncPath() or the default node:fs import")
+    return PRESERVE_RE.search(text)
+
+
+def discover_preserve():
+    return [p for p in walk_dist() if (lambda t: PRESERVE_FN in t and (PRESERVE_ID in t or PRESERVE_RE.search(t)))(read(p))]
+
+
+def preserve_state(text):
+    if PRESERVE_ID in text:
+        if PRESERVE_RE.search(text) or text.count(PRESERVE_ID) != 1:
+            raise PatchError("partial or malformed upgrade-preserve patch")
+        return "applied"
+    preserve_anchor(text)
+    return "needed"
+
+
+def patch_preserve(text):
+    m = preserve_anchor(text)
+    src, dst = m.group(1), m.group(2)
+    new = (f"try{{{m.group(4)}}}catch(_ocE){{if(process.platform!==`android`||_ocE?.code!==`EACCES`)throw _ocE;"
+           f"const _ocTmp=`${{{dst}}}.ocpatch-preserve`;fs.rmSync(_ocTmp,{{force:true}});"
+           f"fs.copyFileSync({src},_ocTmp,fs.constants.COPYFILE_EXCL);fsyncPath(_ocTmp);fs.renameSync(_ocTmp,{dst})}}"
+           f"/* {PRESERVE_ID} */")
+    text = text[:m.start(4)] + new + text[m.end(4):]
+    if preserve_state(text) != "applied":
+        raise PatchError("upgrade-preserve post-patch verification failed")
+    return text
+
+
+# ── sqlite-vec on Android (minified dists only) ─────────────────────────────
+# sqlite-vec ships no Android build and both its loaders key on process.platform:
+# the dist resolver (PLATFORM_VARIANTS[`${process.platform}-${process.arch}`])
+# and node_modules/sqlite-vec/index.{cjs,mjs} (getLoadablePath()). The loaders
+# map android to linux; the native step builds vec0 from the pinned amalgamation
+# of the bundled sqlite-vec version with Termux clang (checksum-pinned source,
+# SHA-256 of the result recorded in a marker), smoke-tests it through node:sqlite
+# (vec_version and a vec0 KNN query) and installs it as
+# node_modules/sqlite-vec-linux-arm64/vec0.so (the glibc prebuild cannot load on
+# Bionic). Needs clang and the Termux SQLite headers (pkg install clang libsqlite).
+VEC_ID = "openclaw-patch-android:sqlite-vec v1"
+VEC_NATIVE_ID = "openclaw-patch-android:sqlite-vec-native v1"
+VEC_PKG = "sqlite-vec-linux-arm64"
+VEC_AMALGAMATION_SHA256 = {
+    "0.1.9": "3acd67cb4aff080c7050926fd3cf8227905fe5b7ee3829d8ee5024ab1283cf61",
+}
+VEC_AMALGAMATION_URL = "https://github.com/asg017/sqlite-vec/releases/download/v{v}/sqlite-vec-{v}-amalgamation.tar.gz"
+VEC_DIST_RE = re.compile(r"const ([\w$]+)=PLATFORM_VARIANTS\[`\$\{process\.platform\}-\$\{process\.arch\}`\]")
+VEC_DIST_NEW = "const {}=PLATFORM_VARIANTS[`${{process.platform===`android`?`linux`:process.platform}}-${{process.arch}}`]/* " + VEC_ID + " */"
+VEC_DIST_DONE_RE = re.compile(r"const ([\w$]+)=PLATFORM_VARIANTS\[`\$\{process\.platform===`android`\?`linux`:process\.platform\}"
+                              r"-\$\{process\.arch\}`\]/\* " + re.escape(VEC_ID) + r" \*/")
+VEC_CJS_OLD = 'const { arch, platform } = require("node:process");'
+VEC_CJS_NEW = ('const { arch, platform: _ocRawPlatform } = require("node:process");\n/* ' + VEC_ID + ' */\n'
+               'const platform = _ocRawPlatform === "android" ? "linux" : _ocRawPlatform;')
+VEC_MJS_OLD = 'import { arch, platform } from "node:process";'
+VEC_MJS_NEW = ('import { arch, platform as _ocRawPlatform } from "node:process";\n/* ' + VEC_ID + ' */\n'
+               'const platform = _ocRawPlatform === "android" ? "linux" : _ocRawPlatform;')
+VEC_SMOKE = r"""
+const { DatabaseSync } = require("node:sqlite");
+const [file, want] = process.argv.slice(1);
+const db = new DatabaseSync(":memory:", { allowExtension: true });
+db.loadExtension(file);
+const v = db.prepare("select vec_version() v").get().v;
+if (v !== want) throw new Error(`vec_version ${v}, expected ${want}`);
+db.exec("create virtual table t using vec0(e float[2]); insert into t(rowid, e) values (1, '[1,0]'), (2, '[0,1]');");
+const r = db.prepare("select rowid from t where e match '[0.9,0.1]' order by distance limit 1").get();
+if (Number(r.rowid) !== 1) throw new Error("vec0 KNN query returned the wrong row");
+console.log("ok " + v);
+"""
+
+
+def vec_gate():
+    """sqlite-vec steps apply only to minified dists whose resolver we recognize."""
+    return any(VEC_DIST_RE.search(read(p)) or VEC_ID in read(p) for p in walk_dist())
+
+
+def vec_pkg_dir(name="sqlite-vec"):
+    return os.path.join(pkg_root(), "node_modules", name)
+
+
+def vec_version():
+    try:
+        with open(os.path.join(vec_pkg_dir(), "package.json"), encoding="utf-8") as f:
+            return json.load(f)["version"]
+    except (OSError, ValueError, KeyError):
+        raise PatchError("cannot read the installed sqlite-vec version")
+
+
+def discover_vecload():
+    if not vec_gate():
+        return []
+    found = [p for p in walk_dist() if (lambda t: VEC_DIST_RE.search(t) or VEC_ID in t)(read(p))]
+    for name in ("index.cjs", "index.mjs"):
+        p = os.path.join(vec_pkg_dir(), name)
+        if not os.path.isfile(p):
+            raise PatchError(f"sqlite-vec loader {name} not found")
+        with open(p, encoding="utf-8") as f:
+            _TEXT[p] = f.read()
+        found.append(p)
+    return found
+
+
+def vecload_state(text):
+    if VEC_ID in text:
+        if VEC_DIST_RE.search(text) or VEC_CJS_OLD in text or VEC_MJS_OLD in text:
+            raise PatchError("partial sqlite-vec loader patch")
+        if text.count(VEC_ID) != 1 or not (VEC_DIST_DONE_RE.search(text) or VEC_CJS_NEW in text or VEC_MJS_NEW in text):
+            raise PatchError("malformed sqlite-vec loader patch")
+        return "applied"
+    count = len(VEC_DIST_RE.findall(text)) + text.count(VEC_CJS_OLD) + text.count(VEC_MJS_OLD)
+    if count != 1:
+        raise PatchError(f"sqlite-vec platform anchor must occur exactly once (found {count})")
+    return "needed"
+
+
+def patch_vecload(text):
+    if VEC_DIST_RE.search(text):
+        text = VEC_DIST_RE.sub(lambda m: VEC_DIST_NEW.format(m.group(1)), text, count=1)
+    elif VEC_CJS_OLD in text:
+        text = text.replace(VEC_CJS_OLD, VEC_CJS_NEW, 1)
+    else:
+        text = text.replace(VEC_MJS_OLD, VEC_MJS_NEW, 1)
+    if vecload_state(text) != "applied":
+        raise PatchError("sqlite-vec loader post-patch verification failed")
+    return text
+
+
+def vec_native_state():
+    """None when the sqlite-vec steps do not apply to this dist; else applied|needed."""
+    if not vec_gate():
+        return None
+    version = vec_version()
+    if version not in VEC_AMALGAMATION_SHA256:
+        raise PatchError(f"sqlite-vec {version} has no pinned amalgamation checksum; add one to VEC_AMALGAMATION_SHA256")
+    d = vec_pkg_dir(VEC_PKG)
+    try:
+        with open(os.path.join(d, NATIVE_MARKER), encoding="utf-8") as f:
+            meta = json.load(f)
+        ok = (meta.get("patch") == VEC_NATIVE_ID and meta.get("sqliteVecVersion") == version
+              and meta.get("amalgamationSha256") == VEC_AMALGAMATION_SHA256[version]
+              and sha256(os.path.join(d, "vec0.so")) == meta.get("vec0Sha256"))
+        return "applied" if ok else "needed"
+    except (OSError, ValueError):
+        return "needed"
+
+
+def build_vec_native():
+    """Build and smoke-test vec0.so in a temporary sibling of the package; return the stage dir."""
+    import tarfile, tempfile, urllib.request
+    for tool in ("clang", "node"):
+        if not shutil.which(tool):
+            raise PatchError(f"{tool} is required to build sqlite-vec for Android")
+    if not os.path.isfile(os.path.join(prefix, "include", "sqlite3ext.h")):
+        raise PatchError(f"{prefix}/include/sqlite3ext.h missing (pkg install libsqlite)")
+    version = vec_version()
+    want = VEC_AMALGAMATION_SHA256[version]
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "openclaw-patch-android", "sqlite-vec", version)
+    os.makedirs(cache, mode=0o700, exist_ok=True)
+    tgz = os.path.join(cache, f"sqlite-vec-{version}-amalgamation.tar.gz")
+    if not os.path.exists(tgz) or sha256(tgz) != want:
+        tmp = tgz + ".download"
+        try:
+            with urllib.request.urlopen(VEC_AMALGAMATION_URL.format(v=version), timeout=120) as r, open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f)
+        except OSError as ex:
+            raise PatchError(f"cannot download the sqlite-vec {version} amalgamation: {ex}")
+        if sha256(tmp) != want:
+            os.unlink(tmp)
+            raise PatchError(f"sqlite-vec {version} amalgamation checksum mismatch (expected {want})")
+        os.replace(tmp, tgz)
+    src_pkg = vec_pkg_dir(VEC_PKG)
+    if not os.path.isfile(os.path.join(src_pkg, "package.json")):
+        raise PatchError(f"{VEC_PKG} package not installed")
+    stage = tempfile.mkdtemp(prefix=".sqlite-vec-native.ocpatch-tmp-", dir=os.path.dirname(src_pkg))
+    try:
+        with tarfile.open(tgz) as tar:
+            members = [m for m in tar.getmembers() if m.name in ("sqlite-vec.c", "sqlite-vec.h")]
+            if len(members) != 2:
+                raise PatchError("sqlite-vec amalgamation lacks sqlite-vec.c/.h")
+            tar.extractall(os.path.join(stage, "src"), members=members, filter="data")
+        pkg = os.path.join(stage, "package")
+        shutil.copytree(src_pkg, pkg, symlinks=True)
+        out = os.path.join(pkg, "vec0.so")
+        if os.path.exists(out):
+            os.unlink(out)
+        run(["clang", "-O2", "-fPIC", "-shared", "-I" + os.path.join(prefix, "include"),
+             "-o", out, os.path.join(stage, "src", "sqlite-vec.c"), "-lm"])
+        smoke = run(["node", "-e", VEC_SMOKE, out, "v" + version])
+        if smoke.strip() != "ok v" + version:
+            raise PatchError("Android sqlite-vec build failed its smoke test")
+        with open(os.path.join(pkg, NATIVE_MARKER), "w", encoding="utf-8") as f:
+            json.dump({"patch": VEC_NATIVE_ID, "sqliteVecVersion": version, "amalgamationSha256": want,
+                       "vec0Sha256": sha256(out), "compiler": run(["clang", "--version"]).splitlines()[0]}, f, indent=2)
+        print(f"built     {os.path.relpath(out, stage)}  sha256 {sha256(out)}  (smoke: {smoke.strip()})")
+        return stage
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def install_vec_native(stage, backup_dir):
+    target = vec_pkg_dir(VEC_PKG)
+    aside = os.path.join(backup_dir, "replaced-" + VEC_PKG)
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    shutil.rmtree(aside, ignore_errors=True)
+    os.replace(target, aside)
+    os.replace(os.path.join(stage, "package"), target)
+    shutil.rmtree(stage, ignore_errors=True)
 
 
 def unique(kind, candidates):
@@ -722,6 +1496,181 @@ def registry_span(text):
 def top_level_keys(body):
     """Keys of the registry object (tab-indented once in the bundle)."""
     return re.findall(r"^\t([A-Za-z0-9_$]+): \{", body, re.M)
+
+
+# Minified bundles nest template literals (`${...}`), use regex literals and put a
+# whole module on one line, so they get a masking scanner: literal and comment
+# contents become spaces, leaving only code punctuation for brace matching.
+_MASKS = {}
+_REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^}")
+_REGEX_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw",
+                "instanceof", "yield", "await"}
+
+
+def js_mask(text):
+    cached = _MASKS.get(id(text))
+    if cached is not None and cached[0] is text:
+        return cached[1]
+    out = list(text)
+    n, i = len(text), 0
+    stack = []          # "b" = code brace, "t" = template substitution
+    in_template = False
+    last, word = "", ""
+    while i < n:
+        c = text[i]
+        if in_template:
+            if c == "\\":
+                out[i] = " "
+                if i + 1 < n:
+                    out[i + 1] = " "
+                i += 2
+                continue
+            if c == "`":
+                in_template, last, word = False, "a", ""
+            elif c == "$" and text.startswith("${", i):
+                stack.append("t")
+                in_template, last, word = False, "(", ""
+                i += 2
+                continue
+            else:
+                out[i] = " " if c != "\n" else "\n"
+            i += 1
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            for k in range(i + 1, min(j, n)):
+                out[k] = " "
+            i, last, word = j + 1, "a", ""
+            continue
+        if c == "`":
+            in_template = True
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            for k in range(i, j):
+                out[k] = " " if text[k] != "\n" else "\n"
+            i = j
+            continue
+        if c == "/" and (last == "" or last in _REGEX_AFTER or word in _REGEX_WORDS):
+            j, in_class = i + 1, False
+            while j < n:
+                d = text[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if d == "[":
+                    in_class = True
+                elif d == "]":
+                    in_class = False
+                elif d == "/" and not in_class:
+                    break
+                elif d == "\n":
+                    raise PatchError("unterminated regular expression literal while scanning minified code")
+                j += 1
+            for k in range(i + 1, min(j, n)):
+                out[k] = " "
+            j += 1
+            while j < n and (text[j].isalnum() or text[j] in "_$"):
+                j += 1
+            i, last, word = j, "a", ""
+            continue
+        if c == "{":
+            stack.append("b")
+        elif c == "}" and stack and stack[-1] == "t":
+            stack.pop()
+            in_template = True
+            i += 1
+            continue
+        elif c == "}" and stack:
+            stack.pop()
+        if c.isalnum() or c in "_$":
+            word = word + c if last == "a" and i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_$") else c
+            last = "a"
+        elif not c.isspace():
+            last, word = c, ""
+        i += 1
+    mask = "".join(out)
+    _MASKS[id(text)] = (text, mask)
+    return mask
+
+
+def js_matching_brace_min(text, open_idx):
+    if text[open_idx] != "{":
+        raise PatchError("internal: brace scan does not start at '{'")
+    mask = js_mask(text)
+    depth = 0
+    for i in range(open_idx, len(mask)):
+        c = mask[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth -= 1
+            if depth == 0:
+                if c != "}":
+                    raise PatchError("mismatched brackets while scanning minified code")
+                return i
+    raise PatchError("unbalanced braces while scanning minified code")
+
+
+def js_function_body(text, fn_idx):
+    """(open, close) brace indices of the body of the function declared at text[fn_idx:]."""
+    mask = js_mask(text)
+    paren = text.index("(", fn_idx)
+    depth = 0
+    for i in range(paren, len(mask)):
+        if mask[i] in "([{":
+            depth += 1
+        elif mask[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                break
+    else:
+        raise PatchError("unbalanced parameter list while scanning minified code")
+    m = re.compile(r"\s*\{").match(mask, i + 1)
+    if not m:
+        raise PatchError("function body not found while scanning minified code")
+    return m.end() - 1, js_matching_brace_min(text, m.end() - 1)
+
+
+def js_object_keys_min(text, open_idx, close_idx):
+    """Identifier keys at the top level of the object literal text[open_idx:close_idx + 1]."""
+    mask = js_mask(text)
+    keys, depth, prev = [], 0, "{"
+    i = open_idx + 1
+    while i < close_idx:
+        c = mask[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth -= 1
+        elif depth == 0 and prev in "{," and (c.isalpha() or c in "_$"):
+            m = re.compile(r"[A-Za-z_$][\w$]*\s*:").match(mask, i)
+            if m:
+                keys.append(mask[i:m.end() - 1].strip())
+                i, prev = m.end(), ":"
+                continue
+        if not c.isspace():
+            prev = c
+        i += 1
+    return keys
+
+
+def registry_span_min(text):
+    if text.count(REGISTRY_DECL_MIN) != 1:
+        raise PatchError(f"'{REGISTRY_DECL_MIN}' must occur exactly once (found {text.count(REGISTRY_DECL_MIN)})")
+    start = text.index(REGISTRY_DECL_MIN) + len(REGISTRY_DECL_MIN) - 1
+    return start, js_matching_brace_min(text, start)
 
 
 # ── runit adapter source ─────────────────────────────────────────────────────
@@ -881,9 +1830,53 @@ ANDROID_ENTRY = """\tandroid: {
 \t\treadRuntime: _ocAndroidReadServiceRuntime
 \t}"""
 
+# runit v3 (minified registries): readCommand also reports the literal `export KEY=VALUE`
+# assignments of the run script, so the service PATH audit sees the exported PATH.
+# Values with expansions, substitutions or other shell syntax are omitted, and the
+# sourced gateway-env.sh is never read.
+_RUNIT_V2_RETURN = """\treturn {
+\t\tprogramArguments: words,
+\t\tworkingDirectory: _OC_ANDROID_HOME,
+\t\tsourcePath: dir + "/run"
+\t};
+}"""
+_RUNIT_V3_RETURN = """\tconst environment = _ocAndroidRunScriptEnvironment(run);
+\treturn {
+\t\tprogramArguments: words,
+\t\tworkingDirectory: _OC_ANDROID_HOME,
+\t\tsourcePath: dir + "/run",
+\t\t...(Object.keys(environment).length > 0 ? { environment } : {})
+\t};
+}
+function _ocAndroidRunScriptEnvironment(run) {
+\tconst environment = {};
+\tfor (const line of run.split("\\n")) {
+\t\tconst m = line.trim().match(/^export\\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+\t\tif (!m) continue;
+\t\tconst raw = m[2].trim();
+\t\tlet value;
+\t\tif (/^"(?:[^"\\\\$`]|\\\\["\\\\$`])*"$/.test(raw)) value = raw.slice(1, -1).replace(/\\\\(["\\\\$`])/g, "$1");
+\t\telse if (/^'[^']*'$/.test(raw)) value = raw.slice(1, -1);
+\t\telse if (/^[^\\s"'`$\\\\;&|<>()#]*$/.test(raw)) value = raw;
+\t\telse continue;
+\t\tenvironment[m[1]] = value;
+\t}
+\treturn environment;
+}"""
+if RUNIT_CODE.count(_RUNIT_V2_RETURN) != 1:
+    raise SystemExit("internal: runit adapter readCommand template changed")
+RUNIT_CODE_V3 = RUNIT_CODE.replace(_RUNIT_V2_RETURN, _RUNIT_V3_RETURN)
+ANDROID_ENTRY_MIN = ("android:{label:\"runit/sv\",loadedText:\"supervised\",notLoadedText:\"not supervised\","
+                     "stage:ignoreServiceWriteResult(_ocAndroidStageService),install:ignoreServiceWriteResult(_ocAndroidInstallService),"
+                     "uninstall:_ocAndroidUninstallService,start:_ocAndroidStartService,stop:_ocAndroidStopService,"
+                     "restart:_ocAndroidRestartService,isLoaded:_ocAndroidIsServiceLoaded,isEnabled:_ocAndroidIsServiceLoaded,"
+                     "readCommand:_ocAndroidReadServiceCommand,readRuntime:_ocAndroidReadServiceRuntime}")
+
 
 # ── patch logic ──────────────────────────────────────────────────────────────
 def service_state(text):
+    if REGISTRY_DECL not in text:
+        return service_state_min(text)
     _, end = registry_span(text)
     keys = top_level_keys(text[text.index(REGISTRY_DECL):end])
     has_marker = PATCH_ID in text
@@ -897,7 +1890,53 @@ def service_state(text):
     return "needed"
 
 
+def service_state_min(text):
+    start, end = registry_span_min(text)
+    keys = js_object_keys_min(text, start, end)
+    if not {"darwin", "linux", "win32"} <= set(keys):
+        raise PatchError(f"minified service registry keys not recognized: {keys}")
+    has_marker = PATCH_ID_V3 in text or PATCH_ID in text
+    android = keys.count("android")
+    if has_marker and android == 1:
+        return "applied"
+    if has_marker or android:
+        raise PatchError(f"partial or foreign android patch (marker={has_marker}, android entries={android})")
+    if any(m in text for m in LEGACY_MARKERS):
+        raise PatchError("legacy v1 patch present; reinstall the package before patching")
+    return "needed"
+
+
+def patch_service_min(text):
+    if "ignoreServiceWriteResult(" not in text:
+        raise PatchError("ignoreServiceWriteResult helper not found")
+    if text.count(SERVICE_REGION_MIN) != 1:
+        raise PatchError("'//!src/daemon/service.ts' must occur exactly once")
+    if "_ocAndroid" in text:
+        raise PatchError("foreign _ocAndroid identifiers already present in the service registry file")
+    fs_name = "fs" if len(FS_IMPORT_MIN_RE.findall(text)) == 1 else "_ocAndroidFs"
+    header = ('import _ocAndroidFs from "node:fs";\n' if fs_name != "fs" else "") + SPAWN_IMPORT
+    first_region = text.find("\n//!")
+    if first_region < 0:
+        raise PatchError("no //! module marker after the import block")
+    text = text[: first_region + 1] + header + text[first_region + 1 :]
+    code = RUNIT_CODE_V3.replace("__PATCH_ID__", PATCH_ID_V3).replace("__FS__", fs_name)
+    decl = text.index(REGISTRY_DECL_MIN)
+    if text[:decl].rstrip()[-1:] not in ("}", ";"):
+        raise PatchError("service registry declaration is not at a statement boundary")
+    text = text[:decl] + "\n" + code.lstrip("\n") + text[decl:]
+    start, end = registry_span_min(text)
+    body_end = len(text[:end].rstrip())
+    if text[body_end - 1] != "}":
+        raise PatchError("registry does not end with a platform entry")
+    text = text[:body_end] + "," + ANDROID_ENTRY_MIN + text[end:]
+    if service_state(text) != "applied":
+        raise PatchError("post-patch verification failed")
+    return text
+
+
 def patch_service(text):
+    if REGISTRY_DECL not in text:
+        return patch_service_min(text)
     if "ignoreServiceWriteResult(" not in text:
         raise PatchError("ignoreServiceWriteResult helper not found")
     if text.count(SERVICE_REGION) != 1:
@@ -930,8 +1969,13 @@ def patch_service(text):
 
 
 def dash_state(text):
-    if DASH_DETECT.search(text):
+    if DASH_DETECT.search(text) or DASH_DETECT_MIN.search(text):
         return "applied"
+    if DASH_ANCHOR not in text and DASH_MIN_RE.search(text):
+        count = len(DASH_MIN_RE.findall(text))
+        if count != 1 or "async function dashboardCommand(" not in text:
+            raise PatchError(f"minified dashboard --no-open anchor must occur once in dashboardCommand (found {count})")
+        return "needed"
     count = text.count(DASH_ANCHOR)
     if count != 1:
         raise PatchError(f"'{DASH_ANCHOR}' must occur exactly once (found {count})")
@@ -939,6 +1983,15 @@ def dash_state(text):
 
 
 def patch_dash(text):
+    if DASH_ANCHOR not in text:
+        m = DASH_MIN_RE.search(text)
+        if text[:m.start()][-1:] not in (";", "{", "}", "\n"):
+            raise PatchError("minified dashboard anchor is not at a statement boundary")
+        line = f'if(process.env.TERMUX_VERSION||process.platform==="android"){m.group(1)}.noOpen=true;/* {DASH_ID} */'
+        text = text[:m.start()] + line + text[m.start():]
+        if dash_state(text) != "applied" or len(DASH_MIN_RE.findall(text)) != 1:
+            raise PatchError("dashboard post-patch verification failed")
+        return text
     idx = text.index(DASH_ANCHOR)
     line_start = text.rfind("\n", 0, idx) + 1
     indent = text[line_start:idx]
@@ -997,25 +2050,35 @@ def main():
         plan += [("owner", p, read(p), None, patch_owner) for p in discover_owner()]
         plan += [("ancestor", p, read(p), None, patch_ancestor) for p in discover_ancestor()]
         plan += [("lifecycle", p, read(p), None, patch_life) for p in discover_life()]
+        plan += [("backup", p, read(p), None, patch_backup) for p in discover_backup()]
+        plan += [("pidns", p, read(p), None, patch_pidns) for p in discover_pidns()]
+        plan += [("vtab", p, read(p), None, patch_vtab) for p in discover_vtab()]
+        plan += [("preserve", p, read(p), None, patch_preserve) for p in discover_preserve()]
+        plan += [("vecload", p, read(p), None, patch_vecload) for p in discover_vecload()]
         states = {"service": service_state, "dashboard": dash_state, "fs-safe": fssafe_state,
                   "loader": loader_state, "proc": proc_state, "migrate": move_state,
                   "birth": birth_state, "owner": owner_state, "ancestor": ancestor_state,
-                  "lifecycle": life_state}
+                  "lifecycle": life_state, "backup": backup_state, "pidns": pidns_state,
+                  "vtab": vtab_state, "preserve": preserve_state, "vecload": vecload_state}
         plan = [(n, p, t, states[n](t), f) for n, p, t, _, f in plan]
         addon = native_state()
+        vec_addon = vec_native_state()
     except PatchError as ex:
         fail(str(ex))
 
     for name, path, _, state, _ in plan:
         print(f"{name:9} {state:7} {os.path.relpath(path, dist)}")
     print(f"{'native':9} {addon:7} {os.path.relpath(native_dir(), dist)}")
+    if vec_addon is not None:
+        print(f"{'vecnative':9} {vec_addon:7} {os.path.relpath(vec_pkg_dir(VEC_PKG), dist)}")
     needed = [(n, p, t, f) for n, p, t, s, f in plan if s == "needed"]
 
     if check_only:
-        names = sorted({n for n, *_ in needed} | ({"native"} if addon == "needed" else set()))
+        names = sorted({n for n, *_ in needed} | ({"native"} if addon == "needed" else set())
+                       | ({"vecnative"} if vec_addon == "needed" else set()))
         print("Patch status: " + ("applied" if not names else "needed: " + ", ".join(names)))
         sys.exit(1 if names else 0)
-    if not needed and addon == "applied":
+    if not needed and addon == "applied" and vec_addon in (None, "applied"):
         print("All Android patches already applied. Nothing to do.")
         return
 
@@ -1025,6 +2088,12 @@ def main():
         for _, path, text, fn in needed:  # several patches may touch one file
             updates[path] = fn(updates.get(path, text))
         stage = build_native() if addon == "needed" else None
+        try:
+            vec_stage = build_vec_native() if vec_addon == "needed" else None
+        except BaseException:
+            if stage:
+                shutil.rmtree(stage, ignore_errors=True)
+            raise
     except PatchError as ex:
         fail(str(ex))
 
@@ -1034,6 +2103,9 @@ def main():
         if stage:
             install_native(stage, backup_dir)
             print(f"installed {os.path.relpath(native_dir(), dist)}  (relinked musl prebuild + Bionic shim)")
+        if vec_stage:
+            install_vec_native(vec_stage, backup_dir)
+            print(f"installed {os.path.relpath(vec_pkg_dir(VEC_PKG), dist)}  (Android vec0 built from the pinned amalgamation)")
         for path, text in updates.items():
             saved = backup(path, backup_dir)
             atomic_write(path, text)

@@ -15,9 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
 
-PATCHER_SHA256 = "47522583f17ec9472a9065bb7874c03193e97699f94b120b7675a27821661661"
+PATCHER_SHA256 = "2b8f4de6c8aa541bfe41583a7566b80655ac91e19359fb848f8b6b6b3ba60681"
 
-# Patch types the patcher reports, in its own reporting order. "native" is the relinked fs-safe addon.
+# Patch types the patcher reports, in its own reporting order. "native" is the relinked fs-safe addon;
+# "vecnative" is the Android build of sqlite-vec's vec0, reported only when the dist uses sqlite-vec.
 PATCH_TYPES = (
     "service",
     "dashboard",
@@ -29,7 +30,13 @@ PATCH_TYPES = (
     "owner",
     "ancestor",
     "lifecycle",
+    "backup",
+    "pidns",
+    "vtab",
+    "preserve",
+    "vecload",
     "native",
+    "vecnative",
 )
 
 # Exit codes of ``openclaw-patch-android --check``. Apply mode exits 0 on success and 2 on error.
@@ -37,7 +44,8 @@ CHECK_APPLIED = 0
 CHECK_NEEDED = 1
 PATCHER_ERROR = 2
 
-_STATUS_LINE = re.compile(r"^(?P<name>[a-z-]+)\s+(?P<state>applied|needed)\s+(?P<path>\S.*)$")
+# "upstream": the release already carries an equivalent fix, so the patch is not needed.
+_STATUS_LINE = re.compile(r"^(?P<name>[a-z-]+)\s+(?P<state>applied|needed|upstream)\s+(?P<path>\S.*)$")
 
 
 class PatcherIntegrityError(RuntimeError):
