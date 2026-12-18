@@ -14,6 +14,13 @@ All notable changes to this project are documented here. Version 1 has no tagged
   build of sqlite-vec's `vec0`). It reports a type as `upstream` when a release already fixes it.
 - The synthetic test package carries anchors for every patch type, and a new test checks that every
   patched module still parses.
+- OpenClaw 2026.12.15 support (patcher sha256
+  `7f67796328d6e79c1ceeed05ca8d3679002fb1338b20c770639680abf3fd232a`): the `lifecycle` patch also
+  recognizes 2026.12's gateway restart owner check, which reads the owner lease through the
+  update-time startup state (`OPENCLAW_UPDATE_IN_PROGRESS`). Synthetic minified 2026.11 and 2026.12
+  lifecycle forms are tested, and CI checks the patch set against 2026.12.15 as well as 2026.10.4.
+- The real-release check expects each release's own set of needed patch types, and its fail-closed
+  tests use anchors from readable and minified releases alike.
 
 ### Added
 

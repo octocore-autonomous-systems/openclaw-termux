@@ -969,7 +969,12 @@ LIFE_WAIT_NEW = ('return process.platform === "win32" || process.platform === "a
 
 # Minified 2026.11: `restartOwnedProcess:t?void 0:async()=>{const e=readGatewayOwnerLease();if(!e||...)return null;`
 # inside runDaemonRestart(), whose service is `const r=resolveGatewayService();`.
-LIFE_MIN_RE = re.compile(r"const ([\w$]+)=readGatewayOwnerLease\(\);if\(!\1\|\|\1\.state===`dead`\|\|\1\.mode!==`foreground`\)return null;")
+# Minified 2026.12 reads the lease through the update-time startup state:
+# `const e=process.env.OPENCLAW_UPDATE_IN_PROGRESS===`1`?await(await import(`./service-start-maintenance-*.mjs`))
+# .readServiceStartupState(readGatewayOwnerLease,`repair`):readGatewayOwnerLease();if(!e||...)return null;`
+LIFE_MIN_RE = re.compile(r"const ([\w$]+)=(?:process\.env\.OPENCLAW_UPDATE_IN_PROGRESS===`1`\?await\(await import\(`\./[\w.-]+\.mjs`\)\)"
+                         r"\.readServiceStartupState\(readGatewayOwnerLease,`repair`\):)?"
+                         r"readGatewayOwnerLease\(\);if\(!\1\|\|\1\.state===`dead`\|\|\1\.mode!==`foreground`\)return null;")
 LIFE_WAIT_MIN_RE = re.compile(r"function postRestartHealthAttempts\(\)\{return process\.platform===`win32`\?")
 LIFE_WAIT_MIN_DONE = 'function postRestartHealthAttempts(){return process.platform===`win32`||process.platform==="android"?'
 

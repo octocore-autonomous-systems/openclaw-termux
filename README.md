@@ -94,7 +94,7 @@ anything is written. The manager runs it only against staged trees, and only if 
 pinned value:
 
 ```text
-sha256  2b8f4de6c8aa541bfe41583a7566b80655ac91e19359fb848f8b6b6b3ba60681  patch/openclaw-patch-android
+sha256  7f67796328d6e79c1ceeed05ca8d3679002fb1338b20c770639680abf3fd232a  patch/openclaw-patch-android
 ```
 
 Changing the patch set means changing that file, this hash and `PATCHER_SHA256` in

@@ -10,7 +10,7 @@ from pathlib import Path
 from openclaw_termux import patcher
 from openclaw_termux.patcher import CHECK_APPLIED, CHECK_NEEDED, PATCHER_ERROR, run_patcher, sha256_file
 from tests import REPO
-from tests.fakeprefix import JS_PATCH_TYPES, FakePrefix
+from tests.fakeprefix import JS_PATCH_TYPES, TESTS, FakePrefix, patcher_constants
 
 
 def tree_hashes(root: Path) -> dict:
@@ -107,6 +107,53 @@ class PatcherBehaviourTest(unittest.TestCase):
         report = run_patcher(self.fp.dist, check=False, backup_dir=self.backups, env=self.fp.env())
         self.assertEqual(report.returncode, PATCHER_ERROR, report.stdout)
         self.assertIn("must occur exactly once", report.error)
+        self.assertEqual(tree_hashes(self.fp.package_dir), before)
+
+
+class LifecycleFormsTest(unittest.TestCase):
+    """The gateway restart owner check in each minified form OpenClaw has shipped."""
+
+    FORMS = TESTS / "fixtures" / "lifecycle"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.fp = FakePrefix(self._tmp.name, gateway_up=False)
+        self.backups = Path(self._tmp.name) / "backups"
+        self.target = self.fp.dist / "gateway-lifecycle.mjs"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def lifecycle_state(self, report):
+        return [e.state for e in report.entries if e.name == "lifecycle"]
+
+    def test_each_minified_form_is_patched_for_runit(self):
+        marker = patcher_constants(["LIFE_ID"])["LIFE_ID"]
+        for form in ("2026.11", "2026.12"):
+            with self.subTest(form=form):
+                self.target.write_text((self.FORMS / f"gateway-lifecycle-{form}.min.mjs").read_text())
+                before = run_patcher(self.fp.dist, env=self.fp.env())
+                self.assertEqual(self.lifecycle_state(before), ["needed"], before.stdout + before.stderr)
+                applied = run_patcher(self.fp.dist, check=False, backup_dir=self.backups, env=self.fp.env())
+                self.assertEqual(applied.returncode, 0, applied.stderr)
+                text = self.target.read_text()
+                self.assertIn('||process.platform==="android"&&await r.isLoaded({env:process.env})'
+                              f".catch(()=>false))return null;/* {marker} */", text)
+                self.assertIn('process.platform===`win32`||process.platform==="android"?', text)
+                after = run_patcher(self.fp.dist, env=self.fp.env())
+                self.assertEqual(after.returncode, CHECK_APPLIED, after.stdout + after.stderr)
+                self.assertEqual(self.lifecycle_state(after), ["applied"])
+                if shutil.which("node"):
+                    check = subprocess.run(["node", "--check", str(self.target)], capture_output=True, text=True)
+                    self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_an_unknown_owner_lease_read_fails_closed(self):
+        text = (self.FORMS / "gateway-lifecycle-2026.12.min.mjs").read_text()
+        self.target.write_text(text.replace("const e=process.env.", "const e=globalThis.process.env.", 1))
+        before = tree_hashes(self.fp.package_dir)
+        report = run_patcher(self.fp.dist, check=False, backup_dir=self.backups, env=self.fp.env())
+        self.assertEqual(report.returncode, PATCHER_ERROR, report.stdout)
+        self.assertIn("expected one gateway restart owner check, found 0", report.error)
         self.assertEqual(tree_hashes(self.fp.package_dir), before)
 
 

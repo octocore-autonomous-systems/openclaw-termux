@@ -10,6 +10,7 @@ native addons.
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -26,6 +27,9 @@ RELEASE = os.environ.get("OPENCLAW_TERMUX_RELEASE")
 EXPECTED_NEEDED = {
     "2026.10.4": {"service", "dashboard", "fs-safe", "native", "loader", "proc", "migrate", "birth", "owner",
                   "ancestor", "lifecycle"},
+    # proc, birth and owner are fixed upstream; 2026.12.15 ships no readTables() virtual-table copy.
+    "2026.12.15": {"service", "dashboard", "fs-safe", "native", "loader", "migrate", "ancestor", "lifecycle",
+                   "backup", "pidns", "preserve", "vecload", "vecnative"},
 }
 # (file name part, anchor, replacement, expected error): the first anchor the release ships is used.
 MISSING_ANCHORS = (
@@ -106,11 +110,24 @@ class RealReleaseTest(unittest.TestCase):
         self.assertIn(error, report.error)
 
     def test_a_duplicated_anchor_in_the_release_fails_closed(self):
-        anchor = "if (!options.noOpen) {"
-        with self._edited("dashboard-", anchor, anchor + "}\n" + anchor):
+        readable = "if (!options.noOpen) {"
+        if self._ships("dashboard-", readable):
+            anchor, separator, error = readable, "}\n", "must occur exactly once"
+        else:
+            anchor = self._first_match("dashboard-", r"if\(![\w$]+\.noOpen\)\{")
+            separator, error = "}", "must occur once in dashboardCommand"
+        with self._edited("dashboard-", anchor, anchor + separator + anchor):
             report = run_patcher(self.view / "dist")
         self.assertEqual(report.returncode, PATCHER_ERROR, report.stdout)
-        self.assertIn("must occur exactly once", report.error)
+        self.assertIn(error, report.error)
+
+    def _first_match(self, name_part, pattern):
+        for path in sorted((self.view / "dist").rglob("*")):
+            if path.is_file() and path.suffix in (".js", ".mjs") and name_part in path.name:
+                m = re.search(pattern, path.read_text(encoding="utf-8", errors="surrogateescape"))
+                if m:
+                    return m.group(0)
+        raise AssertionError(f"no {pattern!r} in the release's {name_part}* files")
 
     def _ships(self, name_part, anchor):
         return any(name_part in path.name and anchor in path.read_text(encoding="utf-8", errors="surrogateescape")
