@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from openclaw_termux.patcher import CHECK_APPLIED, CHECK_NEEDED, PATCH_TYPES, run_patcher
-from tests.test_release import RELEASE, release_view
+from tests.test_release import EXPECTED_NEEDED, RELEASE, release_view
 
 ENABLED = RELEASE and os.environ.get("OPENCLAW_TERMUX_ANDROID_APPLY") == "1" and os.environ.get("TERMUX_VERSION")
 
@@ -27,7 +27,9 @@ class AndroidApplyTest(unittest.TestCase):
 
             before = run_patcher(staged / "dist")
             self.assertEqual(before.returncode, CHECK_NEEDED, before.stderr)
-            self.assertEqual(before.needed, sorted(PATCH_TYPES))
+            self.assertTrue(before.needed and set(before.needed) <= set(PATCH_TYPES), before.needed)
+            if RELEASE in EXPECTED_NEEDED:
+                self.assertEqual(before.needed, sorted(EXPECTED_NEEDED[RELEASE]))
 
             applied = run_patcher(staged / "dist", check=False, backup_dir=backups)
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)

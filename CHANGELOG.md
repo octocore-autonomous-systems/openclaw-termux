@@ -4,6 +4,24 @@ All notable changes to this project are documented here. Version 1 has no tagged
 
 ## Unreleased
 
+### Changed
+
+- The vendored patcher now matches the one in use on JARVIS (the 2026-11-26 Forge patch set, sha256
+  `2b8f4de6c8aa541bfe41583a7566b80655ac91e19359fb848f8b6b6b3ba60681`). It adds the minified-dist
+  forms of the earlier patches and six patch types: `backup` (backup archive publication), `pidns`
+  (PID-namespace identity), `vtab` (state-upgrade copy of virtual tables), `preserve` (state-upgrade
+  swap without `link(2)`), `vecload` (sqlite-vec platform resolution) and `vecnative` (an Android
+  build of sqlite-vec's `vec0`). It reports a type as `upstream` when a release already fixes it.
+- The synthetic test package carries anchors for every patch type, and a new test checks that every
+  patched module still parses.
+- OpenClaw 2026.12.15 support (patcher sha256
+  `7f67796328d6e79c1ceeed05ca8d3679002fb1338b20c770639680abf3fd232a`): the `lifecycle` patch also
+  recognizes 2026.12's gateway restart owner check, which reads the owner lease through the
+  update-time startup state (`OPENCLAW_UPDATE_IN_PROGRESS`). Synthetic minified 2026.11 and 2026.12
+  lifecycle forms are tested, and CI checks the patch set against 2026.12.15 as well as 2026.10.4.
+- The real-release check expects each release's own set of needed patch types, and its fail-closed
+  tests use anchors from readable and minified releases alike.
+
 ### Added
 
 - Design document for v1 ([docs/design.md](docs/design.md)): paths, command surface and exit codes,
