@@ -1,0 +1,424 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Safe OpenClaw update wrapper for Termux
+#
+# Installs the requested OpenClaw release explicitly (npm update does not
+# advance this install), reapplies the Android/runit patches, validates the
+# result, runs Doctor's state migrations while the gateway is stopped, and
+# only then starts the runit-supervised gateway again.
+#
+# Before the live gateway is touched, the target release is REHEARSED on an
+# isolated copy of the live state: a private stage install of the exact target
+# version is patched with openclaw-patch-android, then `doctor --fix
+# --non-interactive` and a full `openclaw gateway run` to "[gateway] ready"
+# (plus `openclaw gateway probe`) run under a private HOME/state dir on a
+# private port, with channels, cron (and so heartbeats), Gmail, canvas, the
+# browser control server, model prewarm, auto-update and mDNS disabled, the
+# Google Chat channel and plugin disabled in the copied config, the Codex
+# app-server replaced by a refusing shim, and `sv` shadowed by a refusing shim.
+# Live SQLite files are only read (`sqlite3 .backup` from read-only opens);
+# paths to the live state dir inside the copies are rewritten to the copy, and
+# the live gateway's copied (ephemeral) leases are cleared as a clean stop
+# would. If any rehearsal step fails, the live upgrade is refused and the live
+# gateway keeps running. The isolated HOME (it holds secret copies) is always
+# removed; filtered logs stay in the rehearsal directory.
+#
+# Usage:
+#   openclaw-update                # rehearse, then install openclaw@latest, patch, validate, migrate, start
+#   openclaw-update VERSION        # same for openclaw@VERSION
+#   openclaw-update --rehearse-only VERSION   # rehearsal only; never stops the live gateway
+#   openclaw-update --check        # dry run: show installed/latest and patch status
+#   openclaw-update --no-doctor VERSION   # skip `doctor --fix` (not recommended across schema changes)
+#   openclaw-update --skip-rehearsal VERSION   # NOT recommended: upgrade live without the isolated rehearsal
+#
+# Environment: OPENCLAW_UPDATE_REHEARSAL_DIR (default ~/.cache/openclaw-update/rehearsal),
+# OPENCLAW_UPDATE_REHEARSAL_PORT (default 18999; never the live gateway port),
+# OPENCLAW_UPDATE_REHEARSAL_TIMEOUT (seconds to reach ready, default 900),
+# OPENCLAW_PATCH_ANDROID (patcher command, default openclaw-patch-android).
+#
+# The gateway is stopped BEFORE npm replaces the package: a running gateway
+# notices "Installation replaced", exits, and runit would otherwise restart it
+# on the new, still-unpatched dist (the 2026-10-17 crash loop). If any step
+# fails after the stop, the gateway is left DOWN and the rollback command is
+# printed; it is never started on an unpatched or unvalidated install.
+#
+# Build prerequisites (one-time, not installed here): `pkg install cmake` for
+# the koffi native module; `pkg install patchelf clang libsqlite` for the
+# Android rebuilds (fs-safe addon, sqlite-vec) done by openclaw-patch-android.
+#
+# History: 2026-11-26 (Forge elo-openclaw session jarvis-runtime-repair) - npm 12
+# support (nodedir via environment, explicit --allow-scripts, lifecycle-pending
+# check), stop-before-install, doctor --fix with the gateway stopped, backup
+# patch in the syntax check, post-start health wait. Previous version:
+# 4ea35418bb40ba97993ec3089e221cd388017c6165a6c256d88ad66c48ca62ad.
+# v2 2026-11-26: isolated migration rehearsal before the live stop (the
+# 2026.11.10 live attempt failed in doctor's maintenance lease and the startup
+# state upgrade after the gateway was already down); the exact resolved version
+# is installed; new patch types in the syntax check. Previous version:
+# a285161c40af879db61f9c4243e979b2f9b2667d4626238d1c4482bc9e60eee4.
+set -euo pipefail
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+PKG_DIR="$PREFIX/lib/node_modules/openclaw"
+OPENCLAW="$PREFIX/bin/openclaw"          # real CLI, not the interactive shell function
+SERVICE_DIR="$PREFIX/var/service/openclaw-gateway"
+LIVE_STATE="${HOME}/.openclaw"
+PATCHER="${OPENCLAW_PATCH_ANDROID:-openclaw-patch-android}"
+# npm 12 blocks dependency install scripts unless named; these are the ones
+# OpenClaw needs (npm prints the list when it blocks them).
+ALLOW_SCRIPTS="${OPENCLAW_UPDATE_ALLOW_SCRIPTS:-@google/genai,esbuild,protobufjs,openclaw}"
+REHEARSAL_ROOT="${OPENCLAW_UPDATE_REHEARSAL_DIR:-$HOME/.cache/openclaw-update/rehearsal}"
+REHEARSAL_PORT="${OPENCLAW_UPDATE_REHEARSAL_PORT:-18999}"
+REHEARSAL_TIMEOUT="${OPENCLAW_UPDATE_REHEARSAL_TIMEOUT:-900}"
+PATCH_TYPES='service|dashboard|fs-safe|loader|proc|migrate|birth|owner|ancestor|lifecycle|backup|pidns|vtab|preserve|vecload'
+SPEC="latest"
+CHECK_ONLY=0
+RUN_DOCTOR=1
+REHEARSE=1
+REHEARSE_ONLY=0
+
+while (( $# )); do
+    case "$1" in
+        --check) CHECK_ONLY=1 ;;
+        --no-doctor) RUN_DOCTOR=0 ;;
+        --rehearse-only) REHEARSE_ONLY=1 ;;
+        --skip-rehearsal) REHEARSE=0 ;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+        -*) echo "ERROR: unknown option: $1" >&2; exit 2 ;;
+        *) SPEC="$1" ;;
+    esac
+    shift
+done
+
+installed_version() { node -p "require('$1/package.json').version" 2>/dev/null || echo none; }
+
+syntax_check_patched() {
+    # The patcher lists each target relative to dist/; syntax-check every one.
+    local dist=$1 status rel
+    status="$("$PATCHER" --check --dist "$dist")" || { echo "$status" >&2; return 1; }
+    echo "$status"
+    while read -r _ _ rel; do
+        [[ -n "$rel" && "$rel" == *.*js ]] && node --check "$dist/$rel"
+    done < <(grep -E "^($PATCH_TYPES) " <<<"$status")
+}
+
+if (( CHECK_ONLY )); then
+    echo "Installed: $(installed_version "$PKG_DIR")"
+    echo "Requested: openclaw@$SPEC -> $(npm view "openclaw@$SPEC" version 2>/dev/null || echo unknown)"
+    echo "npm: $(npm --version)"
+    for tool in cmake patchelf clang sqlite3 python3 curl; do
+        command -v "$tool" >/dev/null || echo "WARNING: $tool missing (pkg install $tool)"
+    done
+    "$PATCHER" --check || true
+    sv status "$SERVICE_DIR" || true
+    exit 0
+fi
+
+for tool in cmake patchelf clang sqlite3 python3 curl; do
+    command -v "$tool" >/dev/null || { echo "ERROR: $tool not found; run 'pkg install $tool' first" >&2; exit 1; }
+done
+[[ "$REHEARSAL_PORT" =~ ^[0-9]+$ ]] || { echo "ERROR: bad OPENCLAW_UPDATE_REHEARSAL_PORT" >&2; exit 2; }
+live_port="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("gateway",{}).get("port",18789))' "$LIVE_STATE/openclaw.json" 2>/dev/null || echo 18789)"
+if [[ "$REHEARSAL_PORT" == "$live_port" || "$REHEARSAL_PORT" == 18789 ]]; then
+    echo "ERROR: the rehearsal port must not be the live gateway port ($live_port)" >&2; exit 2
+fi
+
+before="$(installed_version "$PKG_DIR")"
+VERSION="$(npm view "openclaw@$SPEC" version 2>/dev/null | tail -1)"
+[[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "ERROR: cannot resolve openclaw@$SPEC" >&2; exit 1; }
+echo "Target: openclaw@$SPEC = $VERSION (installed: $before)"
+
+# ── isolated migration rehearsal ─────────────────────────────────────────────
+REH=""; ISO=""; ISO_TMP=""; ISO_PID=""
+rehearsal_cleanup() {
+    if [[ -n "$ISO_PID" ]] && kill -0 "$ISO_PID" 2>/dev/null; then
+        kill -TERM -- "-$ISO_PID" 2>/dev/null || kill -TERM "$ISO_PID" 2>/dev/null || true
+        for _ in $(seq 1 30); do kill -0 "$ISO_PID" 2>/dev/null || break; sleep 1; done
+        kill -KILL -- "-$ISO_PID" 2>/dev/null || true
+    fi
+    ISO_PID=""
+    if [[ -n "$ISO" && -d "$ISO" ]]; then
+        mkdir -p "$REH/logs"
+        cp -p "$ISO"/logs/*.log "$ISO"/logs/*.txt "$REH/logs/" 2>/dev/null || true
+        rm -rf "$ISO"
+    fi
+    [[ -n "$ISO_TMP" && -d "$ISO_TMP" ]] && rm -rf "$ISO_TMP"
+    ISO=""; ISO_TMP=""
+}
+
+rehearsal_fail() {
+    echo "REHEARSAL FAILED: $*" >&2
+    echo "The live gateway was NOT stopped and the live install is unchanged ($before)." >&2
+    echo "Rehearsal logs: $REH/logs" >&2
+    rehearsal_cleanup
+    exit 3
+}
+
+iso_env() {
+    # Isolated, no-delivery environment for every rehearsal OpenClaw process: every inherited
+    # OPENCLAW_*/PI_* variable is dropped, then the isolation set is applied.
+    local drop=() v
+    while read -r v; do drop+=(-u "$v"); done < <(compgen -e | grep -E '^(OPENCLAW_|PI_CODING_AGENT_DIR$)' || true)
+    env "${drop[@]}" PATH="$ISO/bin:$PREFIX/bin" HOME="$ISO" OPENCLAW_HOME="$ISO" \
+        OPENCLAW_STATE_DIR="$ISO/.openclaw" OPENCLAW_CONFIG_PATH="$ISO/.openclaw/openclaw.json" \
+        XDG_CONFIG_HOME="$ISO/.config" XDG_CACHE_HOME="$ISO/.cache" XDG_STATE_HOME="$ISO/.local/state" \
+        XDG_DATA_HOME="$ISO/.local/share" TMPDIR="$ISO_TMP" OPENCLAW_GATEWAY_PORT="$REHEARSAL_PORT" \
+        OPENCLAW_SKIP_CHANNELS=1 OPENCLAW_SKIP_PROVIDERS=1 OPENCLAW_SKIP_CRON=1 OPENCLAW_SKIP_GMAIL_WATCHER=1 \
+        OPENCLAW_SKIP_CANVAS_HOST=1 OPENCLAW_SKIP_BROWSER_CONTROL_SERVER=1 OPENCLAW_SKIP_STARTUP_MODEL_PREWARM=1 \
+        OPENCLAW_NO_AUTO_UPDATE=1 OPENCLAW_DISABLE_BONJOUR=1 OPENCLAW_DISABLE_CRON_HOST_EXECUTION=1 \
+        OPENCLAW_SERVICE_REPAIR_POLICY=external OPENCLAW_NO_RESPAWN=1 \
+        "$@"
+}
+
+make_iso_home() {
+    local rel src dst id
+    mkdir -p "$ISO/.openclaw/state" "$ISO/.openclaw/secrets" "$ISO/.openclaw/extensions" \
+        "$ISO/.openclaw/workspace" "$ISO/bin" "$ISO/logs"
+    # Called in an `||` context, so errexit is off here: every step checks itself.
+    python3 -I - "$LIVE_STATE/openclaw.json" "$ISO/.openclaw/openclaw.json" "$ISO" "$REHEARSAL_PORT" "$LIVE_STATE" <<'PY' || return 1
+import json, os, sys
+live, out, iso, port, live_state = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+c = json.load(open(live, encoding="utf-8"))
+def node(*path):
+    o = c
+    for k in path:
+        if not isinstance(o.get(k), dict):
+            o[k] = {}
+        o = o[k]
+    return o
+for name, ch in (c.get("channels") or {}).items():        # no delivery anywhere
+    if isinstance(ch, dict):
+        ch["enabled"] = False
+        for k in ("serviceAccountFile", "serviceAccount", "serviceAccountRef"):
+            ch.pop(k, None)
+gc = c.get("plugins", {}).get("entries", {}).get("googlechat")
+if isinstance(gc, dict):
+    gc["enabled"] = False
+node("cron")["enabled"] = False                            # 2026.11 heartbeats are cron jobs
+mc = c.get("plugins", {}).get("entries", {}).get("memory-core", {}).get("config", {})
+if isinstance(mc.get("dreaming"), dict):
+    mc["dreaming"]["enabled"] = False
+gw = node("gateway")
+gw["port"], gw["bind"] = port, "loopback"
+if isinstance(gw.get("tailscale"), dict):
+    gw["tailscale"]["mode"] = "off"
+cx = c.get("plugins", {}).get("entries", {}).get("codex", {}).get("config", {}).get("appServer")
+if isinstance(cx, dict) and "command" in cx:
+    cx["command"] = iso + "/bin/codex-app-server-shim"
+def walk(o):
+    if isinstance(o, dict):
+        return {k: walk(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [walk(v) for v in o]
+    if isinstance(o, str) and (o == live_state or o.startswith(live_state + "/")):
+        return iso + "/.openclaw" + o[len(live_state):]
+    return o
+c = walk(c)
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(c, f, indent=2)
+PY
+    for src in "$LIVE_STATE"/secrets/*; do
+        if [[ -f "$src" ]]; then install -m 600 "$src" "$ISO/.openclaw/secrets/$(basename "$src")" || return 1; fi
+    done
+    [[ -f "$LIVE_STATE/extensions/vec0.so" ]] && install -m 600 "$LIVE_STATE/extensions/vec0.so" "$ISO/.openclaw/extensions/vec0.so"
+    local dbs=()
+    for src in "$LIVE_STATE"/state/*.sqlite; do [[ -f "$src" ]] && dbs+=("state/$(basename "$src")"); done
+    for src in "$LIVE_STATE"/agents/*/agent; do
+        id="$(basename "$(dirname "$src")")"
+        mkdir -p "$ISO/.openclaw/agents/$id/agent"
+        [[ -f "$src/openclaw-agent.sqlite" ]] && dbs+=("agents/$id/agent/openclaw-agent.sqlite")
+        [[ -f "$src/models.json" ]] && install -m 600 "$src/models.json" "$ISO/.openclaw/agents/$id/agent/models.json"
+    done
+    # OpenClaw >= 2026.11 keeps local device identities in client/credentials.sqlite; the
+    # 2026.12 state-schema migration refuses ("Local credentials are missing") without it.
+    if [[ -f "$LIVE_STATE/client/credentials.sqlite" ]]; then
+        mkdir -m 700 "$ISO/.openclaw/client"
+        dbs+=("client/credentials.sqlite")
+    fi
+    local copies=()
+    for rel in "${dbs[@]}"; do
+        dst="$ISO/.openclaw/$rel"
+        sqlite3 -readonly "$LIVE_STATE/$rel" ".backup '$dst'" || return 1
+        [[ "$(sqlite3 "$dst" 'pragma quick_check;' | head -1)" == ok ]] || return 1
+        chmod 600 "$dst"
+        copies+=("$dst")
+        echo "  copied $rel (user_version $(sqlite3 "$dst" 'pragma user_version;'))"
+    done
+    # Mirror OpenClaw's own shadow-copy rewrite: no row in the copy may name a live file.
+    python3 -I - "$LIVE_STATE" "$ISO/.openclaw" "${copies[@]}" <<'PY' || return 1
+import re, sqlite3, sys
+old, new, dbs = sys.argv[1], sys.argv[2], sys.argv[3:]
+skip = re.compile(r"_fts(_|$)|_vec(_|$)")
+q = lambda s: '"' + s.replace('"', '""') + '"'
+for db in dbs:
+    con = sqlite3.connect(db, isolation_level=None)
+    con.execute("BEGIN")
+    n = 0
+    for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                            "AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'").fetchall():
+        if skip.search(t):
+            continue
+        for row in con.execute(f"PRAGMA table_info({q(t)})").fetchall():
+            if re.search(r"INT|REAL|BLOB", row[2] or "", re.I):
+                continue
+            try:
+                n += con.execute(f"UPDATE {q(t)} SET {q(row[1])} = replace({q(row[1])}, ?, ?) WHERE typeof({q(row[1])}) = 'text' "
+                                 f"AND instr({q(row[1])}, ?) > 0", (old, new, old)).rowcount
+            except sqlite3.Error:
+                pass
+    con.execute("COMMIT")
+    con.close()
+    print(f"  {db.rsplit('/.openclaw/', 1)[-1]}: {n} live-path row(s) pointed at the copy")
+PY
+    # A clean stop releases the gateway's leases; the copy still holds the live gateway's.
+    sqlite3 "$ISO/.openclaw/state/openclaw.sqlite" \
+        "DELETE FROM agent_database_leases; DELETE FROM state_leases;" 2>/dev/null || true
+    printf '#!%s/bin/sh\necho "sv shim (rehearsal): refused: sv $*" >&2\necho "sv $*" >> %s/logs/shim-calls.txt\nexit 1\n' \
+        "$PREFIX" "$ISO" > "$ISO/bin/sv"
+    printf '#!%s/bin/sh\necho "codex app-server shim (rehearsal): refused" >&2\necho "codex-app-server $*" >> %s/logs/shim-calls.txt\nexit 1\n' \
+        "$PREFIX" "$ISO" > "$ISO/bin/codex-app-server-shim"
+    chmod 700 "$ISO/bin/sv" "$ISO/bin/codex-app-server-shim"
+}
+
+rehearse() {
+    local stage="$REH/stage" spkg rc t0 res ver
+    spkg="$stage/npm-global/lib/node_modules/openclaw"
+    echo "Rehearsal 1/5: stage install of openclaw@$VERSION in $stage"
+    mkdir -p "$stage/home" "$REH/logs"
+    if ! env HOME="$stage/home" OPENCLAW_HOME="$stage/home" OPENCLAW_STATE_DIR="$stage/home/.openclaw" \
+        OPENCLAW_CONFIG_PATH="$stage/home/.openclaw/openclaw.json" TMPDIR="$stage/home" npm_config_nodedir="$PREFIX" \
+        npm install -g --prefix "$stage/npm-global" --cache "$stage/npm-cache" "openclaw@$VERSION" --force \
+        --os linux --cpu arm64 --allow-scripts="$ALLOW_SCRIPTS" > "$REH/logs/npm-install.log" 2>&1; then
+        rehearsal_fail "stage npm install failed (see $REH/logs/npm-install.log)"
+    fi
+    [[ "$(installed_version "$spkg")" == "$VERSION" ]] || rehearsal_fail "stage install is not $VERSION"
+    [[ ! -e "$spkg/.openclaw-lifecycle-pending" ]] || rehearsal_fail "stage install script did not run"
+
+    echo "Rehearsal 2/5: Android patches on the stage"
+    "$PATCHER" --dist "$spkg/dist" --backup-dir "$stage/patch-backups" > "$REH/logs/patch.log" 2>&1 \
+        || rehearsal_fail "openclaw-patch-android failed on $VERSION (see $REH/logs/patch.log)"
+    syntax_check_patched "$spkg/dist" > "$REH/logs/patch-check.log" 2>&1 \
+        || rehearsal_fail "patch check failed on $VERSION (see $REH/logs/patch-check.log)"
+
+    echo "Rehearsal 3/5: isolated copy of live state (read-only on the live side)"
+    python3 -I -c 'import shutil, sys; sys.exit(0 if shutil.disk_usage(sys.argv[1]).free > 3 * 2**30 else 1)' "$REH" \
+        || rehearsal_fail "less than 3 GiB free for the rehearsal copy"
+    ISO="$REH/home"
+    ISO_TMP="$(mktemp -d "$PREFIX/tmp/ocrXXXX")"   # short: spawn-broker socket paths must stay <= 103 bytes
+    local um; um="$(umask)"; umask 077              # secret copies: private files only
+    make_iso_home || rehearsal_fail "could not build the isolated state copy"
+    iso_env node "$spkg/openclaw.mjs" config validate > "$ISO/logs/config-validate.log" 2>&1 \
+        || rehearsal_fail "config validate failed on the isolated copy"
+
+    echo "Rehearsal 4/5: doctor --fix --non-interactive on the copy"
+    set +e
+    iso_env node "$spkg/openclaw.mjs" doctor --fix --non-interactive > "$ISO/logs/doctor.log" 2>&1
+    rc=$?
+    set -e
+    echo "  doctor rc=$rc"
+    (( rc == 0 )) || rehearsal_fail "doctor --fix exited $rc on the isolated copy: $(grep -a -E 'could not|Error' "$ISO/logs/doctor.log" | tail -2 | tr '\n' ' ')"
+    for ver in "$ISO"/.openclaw/state/openclaw.sqlite "$ISO"/.openclaw/agents/*/agent/openclaw-agent.sqlite; do
+        echo "  ${ver#"$ISO"/.openclaw/}: user_version $(sqlite3 -readonly "$ver" 'pragma user_version;')"
+    done
+
+    echo "Rehearsal 5/5: gateway run on 127.0.0.1:$REHEARSAL_PORT until ready, then probe"
+    if curl -s -m 3 -o /dev/null "http://127.0.0.1:$REHEARSAL_PORT/healthz"; then
+        rehearsal_fail "port $REHEARSAL_PORT is already in use"
+    fi
+    iso_env setsid node "$spkg/openclaw.mjs" gateway run --port "$REHEARSAL_PORT" --bind loopback \
+        > "$ISO/logs/gateway.log" 2>&1 < /dev/null &
+    ISO_PID=$!
+    t0=$(date +%s); res=timeout
+    while (( $(date +%s) - t0 < REHEARSAL_TIMEOUT )); do
+        if grep -a -q -E '\[gateway\] (gateway )?ready' "$ISO/logs/gateway.log"; then res=ready; break; fi
+        if curl -s -m 5 "http://127.0.0.1:$REHEARSAL_PORT/readyz" 2>/dev/null | grep -q '"ready":true'; then res=readyz; break; fi
+        kill -0 "$ISO_PID" 2>/dev/null || { res=exited; break; }
+        sleep 5
+    done
+    echo "  gateway: $res after $(( $(date +%s) - t0 ))s"
+    if grep -a -q -E 'State upgrade chain failed|generic copy|no such module|The CLI command failed' "$ISO/logs/gateway.log"; then
+        rehearsal_fail "startup state upgrade did not complete by migration chain: $(grep -a -E 'state/upgrade|Reason' "$ISO/logs/gateway.log" | tail -2 | tr '\n' ' ')"
+    fi
+    [[ "$res" == ready || "$res" == readyz ]] \
+        || rehearsal_fail "gateway did not become ready ($res): $(grep -a -E 'Reason|failed' "$ISO/logs/gateway.log" | tail -2 | tr '\n' ' ')"
+    iso_env node "$spkg/openclaw.mjs" gateway probe --port "$REHEARSAL_PORT" --timeout 20000 --json \
+        > "$ISO/logs/probe.log" 2>&1 || rehearsal_fail "gateway probe failed on port $REHEARSAL_PORT"
+    grep -q '"ok": *true' "$ISO/logs/probe.log" || rehearsal_fail "gateway probe did not report ok"
+    echo "  probe ok on port $REHEARSAL_PORT"
+    rehearsal_cleanup
+    umask "$um"
+    echo "Rehearsal passed for openclaw@$VERSION (logs: $REH/logs)."
+}
+
+if (( REHEARSE )); then
+    REH="$REHEARSAL_ROOT/$VERSION-$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$REHEARSAL_ROOT"
+    mkdir -m 700 "$REH"
+    trap 'rehearsal_cleanup' EXIT
+    trap 'rehearsal_fail "interrupted"' INT TERM
+    rehearse
+    trap - EXIT INT TERM
+    # The stage install is only needed for the rehearsal; keep the logs.
+    rm -rf "$REH/stage"
+else
+    echo "WARNING: --skip-rehearsal: upgrading the live gateway without an isolated rehearsal." >&2
+fi
+if (( REHEARSE_ONLY )); then
+    echo "Rehearse-only: live gateway and install left unchanged ($before)."
+    exit 0
+fi
+
+GATEWAY_STOPPED=0
+on_error() {
+    local rc=$?
+    if (( GATEWAY_STOPPED )); then
+        echo "ERROR (rc=$rc): update failed; the gateway was left STOPPED on purpose." >&2
+        echo "Roll back with: openclaw-update --skip-rehearsal $before   (then check: sv status $SERVICE_DIR)" >&2
+    else
+        echo "ERROR (rc=$rc): update failed before the gateway was stopped; it is still running $before." >&2
+    fi
+}
+trap on_error ERR
+
+echo "Stopping gateway before replacing the package (installed: $before)..."
+sv -w 120 down "$SERVICE_DIR"
+GATEWAY_STOPPED=1
+sv status "$SERVICE_DIR" || true
+
+echo "Installing openclaw@$VERSION..."
+npm_config_nodedir="$PREFIX" npm install -g "openclaw@$VERSION" --force --os linux --cpu arm64 \
+    --allow-scripts="$ALLOW_SCRIPTS"
+echo "Installed: $(installed_version "$PKG_DIR")"
+if [[ -e "$PKG_DIR/.openclaw-lifecycle-pending" ]]; then
+    echo "ERROR: $PKG_DIR/.openclaw-lifecycle-pending exists; an OpenClaw install script did not run." >&2
+    false
+fi
+
+echo "Applying Termux/Android patches..."
+"$PATCHER"
+
+echo "Verifying patches and syntax..."
+syntax_check_patched "$PKG_DIR/dist"
+
+echo "Validating CLI and config..."
+"$OPENCLAW" --version
+"$OPENCLAW" config validate
+
+if (( RUN_DOCTOR )); then
+    # Runs state migrations that need the database lease the gateway would
+    # hold. No timeout: interrupting a migration is worse than waiting.
+    echo "Running doctor --fix --non-interactive with the gateway stopped..."
+    "$OPENCLAW" doctor --fix --non-interactive
+fi
+
+echo "Starting gateway..."
+sv -w 60 up "$SERVICE_DIR"
+GATEWAY_STOPPED=0
+for _ in $(seq 1 60); do
+    "$OPENCLAW" gateway probe >/dev/null 2>&1 && break
+    sleep 5
+done
+sv status "$SERVICE_DIR"
+"$OPENCLAW" gateway probe
+
+echo "Done: $before -> $(installed_version "$PKG_DIR"). Check: openclaw health; codex-termux-update --check-live --verify-agent"
