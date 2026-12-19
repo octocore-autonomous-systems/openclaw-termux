@@ -26,10 +26,10 @@ RELEASE = os.environ.get("OPENCLAW_TERMUX_RELEASE")
 # one known type.
 EXPECTED_NEEDED = {
     "2026.10.4": {"service", "dashboard", "fs-safe", "native", "loader", "proc", "migrate", "birth", "owner",
-                  "ancestor", "lifecycle"},
+                  "ancestor", "lifecycle", "archive"},
     # proc, birth and owner are fixed upstream; 2026.12.15 ships no readTables() virtual-table copy.
     "2026.12.15": {"service", "dashboard", "fs-safe", "native", "loader", "migrate", "ancestor", "lifecycle",
-                   "backup", "pidns", "preserve", "vecload", "vecnative"},
+                   "backup", "pidns", "preserve", "archive", "vecload", "vecnative"},
 }
 # (file name part, anchor, replacement, expected error): the first anchor the release ships is used.
 MISSING_ANCHORS = (
@@ -59,7 +59,7 @@ def release_view(version: str) -> Path:
     """Return ``<cache>/<version>/openclaw``, building it with npm pack on first use."""
     root = CACHE / version
     view = root / "openclaw"
-    if (view / ".complete-v2").exists():
+    if (view / ".complete-v3").exists():
         return view
     shutil.rmtree(root, ignore_errors=True)
     downloads = root / "downloads"
@@ -77,8 +77,10 @@ def release_view(version: str) -> Path:
     deps = {**manifest.get("optionalDependencies", {}), **manifest.get("dependencies", {})}
     if "sqlite-vec" in deps:
         _extract(pack(f"sqlite-vec@{deps['sqlite-vec']}"), view / "node_modules" / "sqlite-vec")
+        # The patcher replaces this package's library with an Android build.
+        _extract(pack(f"sqlite-vec-linux-arm64@{deps['sqlite-vec']}"), view / "node_modules" / "sqlite-vec-linux-arm64")
     shutil.rmtree(downloads)
-    (view / ".complete-v2").touch()
+    (view / ".complete-v3").touch()
     return view
 
 

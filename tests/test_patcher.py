@@ -1,5 +1,6 @@
 """The vendored patcher: integrity, and its real behaviour against the fake package."""
 
+import json
 import re
 import shutil
 import subprocess
@@ -155,6 +156,74 @@ class LifecycleFormsTest(unittest.TestCase):
         self.assertEqual(report.returncode, PATCHER_ERROR, report.stdout)
         self.assertIn("expected one gateway restart owner check, found 0", report.error)
         self.assertEqual(tree_hashes(self.fp.package_dir), before)
+
+
+class ArchivePublicationTest(unittest.TestCase):
+    """Transcript archives are published without link(2) on Android, and never over an existing file."""
+
+    # Runs the module with link(2) refused as on Android. argv: module, folder, platform, what appears
+    # at the target while the link is attempted ("", "same" or "other").
+    DRIVER = """
+import fs from "node:fs"; import path from "node:path"; import { pathToFileURL } from "node:url";
+const [mod, dir, platform, race] = process.argv.slice(2);
+Object.defineProperty(process, "platform", { value: platform });
+const m = await import(pathToFileURL(mod).href);
+const bytes = Buffer.from("transcript"), archiveName = "a.jsonl.zst";
+fs.linkSync = (from, to) => {
+  if (race) fs.writeFileSync(to, race === "same" ? bytes : "other");
+  throw Object.assign(new Error("EACCES: permission denied, link"), { code: "EACCES" });
+};
+let error = null;
+try { m.publishEncodedSessionTranscriptArchive({ archiveDirectory: dir, archiveName, bytes, sha256: m.hashSessionArchiveBytes(bytes) }); }
+catch (e) { error = e.message; }
+const files = Object.fromEntries(fs.readdirSync(dir).map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]));
+console.log(JSON.stringify({ error, files }));
+"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fp = FakePrefix(self._tmp.name, gateway_up=False)
+        self.target = self.fp.dist / "session-archive-artifact.mjs"
+
+    def patch(self):
+        return run_patcher(self.fp.dist, check=False, backup_dir=Path(self._tmp.name) / "backups", env=self.fp.env())
+
+    def publish(self, platform="android", race=""):
+        driver = Path(self._tmp.name) / "driver.mjs"
+        driver.write_text(self.DRIVER)
+        folder = Path(tempfile.mkdtemp(dir=self._tmp.name))
+        result = subprocess.run(["node", str(driver), str(self.target), str(folder), platform, race],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_publication_before_and_after_the_patch(self):
+        self.assertIn("EACCES", self.publish()["error"])
+        self.assertEqual(self.patch().returncode, 0)
+        self.assertEqual(self.publish(), {"error": None, "files": {"a.jsonl.zst": "transcript"}})
+        self.assertIn("EACCES", self.publish(platform="linux")["error"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_an_archive_that_appears_meanwhile_is_not_replaced(self):
+        self.assertEqual(self.patch().returncode, 0)
+        self.assertEqual(self.publish(race="same"), {"error": None, "files": {"a.jsonl.zst": "transcript"}})
+        other = self.publish(race="other")
+        self.assertIn("verification failed", other["error"])
+        self.assertEqual(other["files"], {"a.jsonl.zst": "other"})
+
+    def test_an_unknown_form_fails_closed_and_a_link_free_form_is_upstream(self):
+        text = self.target.read_text()
+        self.target.write_text(text.replace("fs.linkSync(r,n)", "fs.linkSync(r,n,0)"))
+        before = tree_hashes(self.fp.package_dir)
+        report = self.patch()
+        self.assertEqual(report.returncode, PATCHER_ERROR, report.stdout)
+        self.assertIn("transcript archive link anchor must occur exactly once", report.error)
+        self.assertEqual(tree_hashes(self.fp.package_dir), before)
+        self.target.write_text(text.replace("fs.linkSync(r,n)", "fs.renameSync(r,n)"))
+        report = run_patcher(self.fp.dist, env=self.fp.env())
+        self.assertEqual([e.state for e in report.entries if e.name == "archive"], ["upstream"])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,12 @@ All notable changes to this project are documented here. Version 1 has no tagged
   recognizes 2026.12's gateway restart owner check, which reads the owner lease through the
   update-time startup state (`OPENCLAW_UPDATE_IN_PROGRESS`). Synthetic minified 2026.11 and 2026.12
   lifecycle forms are tested, and CI checks the patch set against 2026.12.15 as well as 2026.10.4.
+- New patch type `archive` (patcher sha256
+  `20764a893ee9832af1eca59208008f750ab264acedd4590327ecafcad6fffa30`): on Android, OpenClaw
+  publishes transcript archives by rename when hard links are refused. Without it, cold storage of
+  idle chats, on by default, fails every minute. An existing archive is never replaced.
+  `openclaw-update` now copies cold archives into its rehearsal, because the database refers to
+  them. The Termux-only apply test fetches the sqlite-vec platform package that 2026.12 needs.
 - The real-release check expects each release's own set of needed patch types, and its fail-closed
   tests use anchors from readable and minified releases alike.
 

@@ -46,7 +46,7 @@ SERVICE = "openclaw-gateway"
 AGENTS = ("proving-ground", "main", "openclaw")
 PLUGINS = ("codex",)
 JS_PATCH_TYPES = ("service", "dashboard", "fs-safe", "loader", "proc", "migrate", "birth", "owner", "ancestor", "lifecycle",
-                  "backup", "pidns", "vtab", "preserve", "vecload")
+                  "backup", "pidns", "vtab", "preserve", "archive", "vecload")
 
 
 def patcher_constants(names: Iterable[str]) -> dict:
