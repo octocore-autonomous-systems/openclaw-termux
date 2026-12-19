@@ -24,6 +24,12 @@ All notable changes to this project are documented here. Version 1 has no tagged
 
 ### Added
 
+- `update/openclaw-update`, the update script in use on JARVIS, moved in byte-for-byte and then
+  changed: after stopping the gateway and before `doctor --fix`, it releases database leases whose
+  owner process is provably gone. This covers a PID that Android gave to another app after a reboot,
+  which OpenClaw takes for a live owner. Leases of live or unknown owners are kept, and
+  released rows are recorded in `~/.cache/openclaw-update/released-leases/`. New option
+  `--release-dead-leases [--dry-run]` runs only that step.
 - Design document for v1 ([docs/design.md](docs/design.md)): paths, command surface and exit codes,
   staged update, health gate, rollback, snapshots and state pairing, doctor, and testing.
 - The Android patch set `patch/openclaw-patch-android`, moved in byte-for-byte (sha256

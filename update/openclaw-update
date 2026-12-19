@@ -27,13 +27,24 @@
 #   openclaw-update VERSION        # same for openclaw@VERSION
 #   openclaw-update --rehearse-only VERSION   # rehearsal only; never stops the live gateway
 #   openclaw-update --check        # dry run: show installed/latest and patch status
+#   openclaw-update --release-dead-leases [--dry-run]   # only release leases left by dead processes
 #   openclaw-update --no-doctor VERSION   # skip `doctor --fix` (not recommended across schema changes)
 #   openclaw-update --skip-rehearsal VERSION   # NOT recommended: upgrade live without the isolated rehearsal
 #
 # Environment: OPENCLAW_UPDATE_REHEARSAL_DIR (default ~/.cache/openclaw-update/rehearsal),
 # OPENCLAW_UPDATE_REHEARSAL_PORT (default 18999; never the live gateway port),
 # OPENCLAW_UPDATE_REHEARSAL_TIMEOUT (seconds to reach ready, default 900),
-# OPENCLAW_PATCH_ANDROID (patcher command, default openclaw-patch-android).
+# OPENCLAW_PATCH_ANDROID (patcher command, default openclaw-patch-android),
+# OPENCLAW_UPDATE_LEASE_LOG_DIR (released lease rows, default ~/.cache/openclaw-update/released-leases).
+#
+# A reboot or an Android process kill ends the gateway without releasing its
+# leases in state/openclaw.sqlite. OpenClaw ignores a lease whose owner PID is
+# gone, but after a reboot Android may have given that PID to another app. An
+# app cannot inspect another app's process, so OpenClaw then takes the owner for
+# alive and `doctor --fix` refuses ("An agent database is in use"), as on
+# 2026-12-18. So, with the gateway stopped and before doctor runs, leases whose
+# owner is provably gone are released, including those older than this boot. A
+# lease whose owner is alive, or cannot be judged, is kept, and doctor decides.
 #
 # The gateway is stopped BEFORE npm replaces the package: a running gateway
 # notices "Installation replaced", exits, and runit would otherwise restart it
@@ -55,6 +66,10 @@
 # state upgrade after the gateway was already down); the exact resolved version
 # is installed; new patch types in the syntax check. Previous version:
 # a285161c40af879db61f9c4243e979b2f9b2667d4626238d1c4482bc9e60eee4.
+# v3 2026-12-19 (JARVIS): dead-owner leases are released before doctor, and the
+# script is maintained in octocore-autonomous-systems/openclaw-termux (update/).
+# Previous version:
+# 70cce69ef6a42e68812c01d651787615c8ad178df80d0b59460dabca8e9ff1a1.
 set -euo pipefail
 
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
@@ -75,6 +90,9 @@ CHECK_ONLY=0
 RUN_DOCTOR=1
 REHEARSE=1
 REHEARSE_ONLY=0
+LEASES_ONLY=0
+LEASE_LOG_DIR="${OPENCLAW_UPDATE_LEASE_LOG_DIR:-$HOME/.cache/openclaw-update/released-leases}"
+LEASE_DRY_RUN=0
 
 while (( $# )); do
     case "$1" in
@@ -82,6 +100,8 @@ while (( $# )); do
         --no-doctor) RUN_DOCTOR=0 ;;
         --rehearse-only) REHEARSE_ONLY=1 ;;
         --skip-rehearsal) REHEARSE=0 ;;
+        --release-dead-leases) LEASES_ONLY=1 ;;
+        --dry-run) LEASE_DRY_RUN=1 ;;
         -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         -*) echo "ERROR: unknown option: $1" >&2; exit 2 ;;
         *) SPEC="$1" ;;
@@ -100,6 +120,102 @@ syntax_check_patched() {
         [[ -n "$rel" && "$rel" == *.*js ]] && node --check "$dist/$rel"
     done < <(grep -E "^($PATCH_TYPES) " <<<"$status")
 }
+
+release_dead_leases() {
+    # Arguments: the state database, the folder for a record of the released rows, 1 for a dry run.
+    python3 -I - "$1" "$2" "$3" <<'PY'
+import json, os, sqlite3, sys, time
+db, log_dir, dry = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+try:
+    boot_ms = (time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)) * 1000
+except (AttributeError, OSError):
+    boot_ms = None
+
+def start_time(pid):
+    # Field 22 of /proc/PID/stat, the value OpenClaw records; the name in field 2 may hold spaces.
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return int(f.read().rpartition(")")[2].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+def judge(pid, started, opened_ms):
+    """Return (dead, reason). Anything that is not proof of death keeps the lease."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False, "no usable owner PID"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True, "owner process is gone"
+    except PermissionError:
+        # Another user's process. The PID was reused if the lease is older than this boot
+        # (a minute of slack for clock corrections).
+        if boot_ms is not None and isinstance(opened_ms, int) and 0 < opened_ms < boot_ms - 60000:
+            return True, "lease predates this boot and another app now has the PID"
+        return False, "PID belongs to another user"
+    now = start_time(pid)
+    if isinstance(started, int) and now is not None and now != started:
+        return True, "PID was reused by a later process"
+    return False, "owner is running" if now is not None and now == started else "owner may be running"
+
+if not os.path.isfile(db):
+    print(f"  no state database at {db}; nothing to release")
+    sys.exit(0)
+con = sqlite3.connect(db, timeout=30, isolation_level=None)
+con.row_factory = sqlite3.Row
+tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+con.execute("BEGIN" if dry else "BEGIN IMMEDIATE")
+released, kept = [], 0
+found = []
+if "agent_database_leases" in tables:
+    for r in con.execute("SELECT * FROM agent_database_leases").fetchall():
+        r = dict(r)
+        found.append(("agent_database_leases", ("lease_id", "owner_pid"), r, f"agent {r.get('agent_id')}",
+                      r.get("owner_pid"), r.get("owner_start_time"), r.get("opened_at")))
+if "state_leases" in tables:
+    for r in con.execute("SELECT * FROM state_leases").fetchall():
+        r = dict(r)
+        try:
+            owner = json.loads(r.get("payload_json") or "{}").get("owner")
+        except (ValueError, AttributeError):
+            owner = None
+        if not isinstance(owner, dict) or "pid" not in owner:
+            continue                                        # not a process lease; it expires by itself
+        found.append(("state_leases", ("scope", "lease_key", "owner"), r, f"{r['scope']}/{r['lease_key']}",
+                      owner["pid"], owner.get("startedAt"), r.get("created_at")))
+for table, keys, row, label, pid, started, opened in found:
+    dead, why = judge(pid, started, opened)
+    verb = ("would release" if dry else "released") if dead else "kept"
+    if dead:
+        released.append({"table": table, "reason": why, "row": row})
+        if not dry:
+            n = con.execute(f"DELETE FROM {table} WHERE " + " AND ".join(f"{k} = ?" for k in keys),
+                            [row[k] for k in keys]).rowcount
+            if n != 1:
+                raise SystemExit(f"ERROR: expected to release 1 row of {table}, matched {n}; nothing was changed")
+    else:
+        kept += 1
+    print(f"  {verb}: {table} {label}, PID {pid} ({why})")
+if released and not dry:
+    # Written before the commit, so a released row can always be put back.
+    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+    out = os.path.join(log_dir, time.strftime("%Y%m%d_%H%M%S") + f"-{os.getpid()}.json")
+    with os.fdopen(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        json.dump({"database": db, "released": released}, f, indent=2)
+    print(f"  record: {out}")
+con.execute("ROLLBACK" if dry else "COMMIT")
+con.close()
+print(f"  {len(released)} dead-owner lease(s) {'found' if dry else 'released'}, {kept} kept")
+PY
+}
+
+if (( LEASE_DRY_RUN && ! LEASES_ONLY )); then
+    echo "ERROR: --dry-run goes with --release-dead-leases (use --check for an update)" >&2; exit 2
+fi
+if (( LEASES_ONLY )); then
+    release_dead_leases "$LIVE_STATE/state/openclaw.sqlite" "$LEASE_LOG_DIR" "$LEASE_DRY_RUN"
+    exit 0
+fi
 
 if (( CHECK_ONLY )); then
     echo "Installed: $(installed_version "$PKG_DIR")"
@@ -328,10 +444,10 @@ rehearse() {
     iso_env setsid node "$spkg/openclaw.mjs" gateway run --port "$REHEARSAL_PORT" --bind loopback \
         > "$ISO/logs/gateway.log" 2>&1 < /dev/null &
     ISO_PID=$!
-    t0=$(date +%s); res=timeout
+    t0=$(date +%s); res="timeout"
     while (( $(date +%s) - t0 < REHEARSAL_TIMEOUT )); do
         if grep -a -q -E '\[gateway\] (gateway )?ready' "$ISO/logs/gateway.log"; then res=ready; break; fi
-        if curl -s -m 5 "http://127.0.0.1:$REHEARSAL_PORT/readyz" 2>/dev/null | grep -q '"ready":true'; then res=readyz; break; fi
+        if [[ "$(curl -s -m 5 "http://127.0.0.1:$REHEARSAL_PORT/readyz" 2>/dev/null)" == *'"ready":true'* ]]; then res=readyz; break; fi
         kill -0 "$ISO_PID" 2>/dev/null || { res=exited; break; }
         sleep 5
     done
@@ -407,6 +523,8 @@ echo "Validating CLI and config..."
 if (( RUN_DOCTOR )); then
     # Runs state migrations that need the database lease the gateway would
     # hold. No timeout: interrupting a migration is worse than waiting.
+    echo "Releasing leases left by dead processes..."
+    release_dead_leases "$LIVE_STATE/state/openclaw.sqlite" "$LEASE_LOG_DIR" 0
     echo "Running doctor --fix --non-interactive with the gateway stopped..."
     "$OPENCLAW" doctor --fix --non-interactive
 fi
