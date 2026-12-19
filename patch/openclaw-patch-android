@@ -64,6 +64,12 @@
 # denies link(2) (EACCES) and the swap aborts on every restart. On Android an
 # EACCES link becomes an exclusive, fsynced copy renamed into the .pre name.
 #
+# archive: transcript archives (cold storage of idle chats, on by default, and
+# deleted or reset chats) are published by hard link, so on Android every
+# attempt fails and is retried each minute. On Android a refused link(2) becomes
+# a rename if the target is absent; upstream's SHA-256 check still follows, and
+# an existing archive is never replaced.
+#
 # sqlite-vec (minified dists only): vecload maps android to linux in the dist
 # resolver (PLATFORM_VARIANTS) and in node_modules/sqlite-vec/index.{cjs,mjs};
 # vecnative builds vec0 from the checksum-pinned amalgamation of the installed
@@ -196,12 +202,13 @@ FSSAFE_CLONE_CALL_RE = re.compile(r'(return\s+await\s+([\w$]+)\.copyFileExclusiv
 FSSAFE_ERA = {"upstream_link": False}
 
 # Cheap prefilter: a file can only hold an anchor if it contains one of these.
+ARCH_KEYWORD = "publishEncodedSessionTranscriptArchive"
 KEYWORDS = ("GATEWAY_SERVICE_REGISTRY", "noOpen", "linkSync", "HARDLINK_FALLBACK_CODES", "NATIVE_COPY_FALLBACK_CODES",
             "isHardlinkFallbackError", "ENOTSUP", "EOPNOTSUPP", "copyFileExclusive", "isMusl", "targetFor(",
             "getProcessStartTime", "moveMigrationArtifact", "birthtime", "classifyTempWorkspaceOwner",
             "privateDirectory", "writableByOtherUsers", "ownerCanReplaceChild", "SQLite staging ancestor",
             "restartOwnedProcess", "publishPreparedBackupArchive", "/proc/self/ns/pid", "PLATFORM_VARIANTS",
-            "function readTables(", "function preserve(", "openclaw-patch-android")
+            "function readTables(", "function preserve(", ARCH_KEYWORD, "openclaw-patch-android")
 
 
 class PatchError(Exception):
@@ -1275,6 +1282,59 @@ def patch_preserve(text):
     return text
 
 
+# ── transcript archive publication without link(2) ───────────────────────────
+# publishEncodedSessionTranscriptArchive() writes <archive>.<uuid>.tmp (fsynced),
+# hard-links it to the archive name, removes the temporary file and verifies the
+# archive's SHA-256. The link only serves as a no-replace rename. Android denies
+# link(2) to apps (EACCES). The patch renames instead when the target is absent.
+# A target that appeared meanwhile is left alone, as upstream does for EEXIST,
+# and the unchanged SHA-256 check then accepts or rejects it.
+ARCH_ID = "openclaw-patch-android:archive-publish v1"
+ARCH_FN = "function publishEncodedSessionTranscriptArchive("
+ARCH_RE = re.compile(r"fs\.linkSync\(([\w$]+),\s*([\w$]+)\)(?=;?\s*\}\s*catch\s*\(([\w$]+)\)\s*\{\s*"
+                     r"if\s*\(!hasErrnoCode\(\3,\s*([`\"])EEXIST\4\)\)\s*throw \3;?\s*\}\s*finally\s*\{\s*"
+                     r"fs\.rmSync\(\1,\s*\{\s*force:\s*true\s*\}\))")
+
+
+def archive_body(text):
+    if text.count(ARCH_FN) != 1:
+        raise PatchError("publishEncodedSessionTranscriptArchive() must occur exactly once")
+    start, end = js_function_body(text, text.index(ARCH_FN))
+    return start, end
+
+
+def discover_archive():
+    return [p for p in walk_dist() if ARCH_FN in read(p)]
+
+
+def archive_state(text):
+    start, end = archive_body(text)
+    body = text[start:end]
+    if ARCH_ID in text:
+        if text.count(ARCH_ID) != 1 or ARCH_ID not in body or ARCH_RE.search(body):
+            raise PatchError("partial or malformed transcript archive patch")
+        return "applied"
+    if not re.search(r"\blink(?:Sync)?\(", body):
+        return "upstream"
+    if len(ARCH_RE.findall(body)) != 1 or len(re.findall(r"\blink(?:Sync)?\(", body)) != 1:
+        raise PatchError("transcript archive link anchor must occur exactly once")
+    if not re.search(r'(?:^|;)import fs from ?"node:fs";', text, re.M):
+        raise PatchError("transcript archive module lacks the default node:fs import")
+    return "needed"
+
+
+def patch_archive(text):
+    start, end = archive_body(text)
+    m = ARCH_RE.search(text, start, end)
+    tmp, dst = m.group(1), m.group(2)
+    new = (f'try{{fs.linkSync({tmp},{dst})}}catch(_ocE){{if(process.platform!=="android"||_ocE?.code!=="EACCES")throw _ocE;'
+           f"if(!fs.existsSync({dst}))fs.renameSync({tmp},{dst})}}/* {ARCH_ID} */")
+    text = text[:m.start()] + new + text[m.end():]
+    if archive_state(text) != "applied":
+        raise PatchError("transcript archive post-patch verification failed")
+    return text
+
+
 # ── sqlite-vec on Android (minified dists only) ─────────────────────────────
 # sqlite-vec ships no Android build and both its loaders key on process.platform:
 # the dist resolver (PLATFORM_VARIANTS[`${process.platform}-${process.arch}`])
@@ -2059,12 +2119,13 @@ def main():
         plan += [("pidns", p, read(p), None, patch_pidns) for p in discover_pidns()]
         plan += [("vtab", p, read(p), None, patch_vtab) for p in discover_vtab()]
         plan += [("preserve", p, read(p), None, patch_preserve) for p in discover_preserve()]
+        plan += [("archive", p, read(p), None, patch_archive) for p in discover_archive()]
         plan += [("vecload", p, read(p), None, patch_vecload) for p in discover_vecload()]
         states = {"service": service_state, "dashboard": dash_state, "fs-safe": fssafe_state,
                   "loader": loader_state, "proc": proc_state, "migrate": move_state,
                   "birth": birth_state, "owner": owner_state, "ancestor": ancestor_state,
                   "lifecycle": life_state, "backup": backup_state, "pidns": pidns_state,
-                  "vtab": vtab_state, "preserve": preserve_state, "vecload": vecload_state}
+                  "vtab": vtab_state, "preserve": preserve_state, "archive": archive_state, "vecload": vecload_state}
         plan = [(n, p, t, states[n](t), f) for n, p, t, _, f in plan]
         addon = native_state()
         vec_addon = vec_native_state()

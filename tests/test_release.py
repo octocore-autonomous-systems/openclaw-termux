@@ -26,10 +26,10 @@ RELEASE = os.environ.get("OPENCLAW_TERMUX_RELEASE")
 # one known type.
 EXPECTED_NEEDED = {
     "2026.10.4": {"service", "dashboard", "fs-safe", "native", "loader", "proc", "migrate", "birth", "owner",
-                  "ancestor", "lifecycle"},
+                  "ancestor", "lifecycle", "archive"},
     # proc, birth and owner are fixed upstream; 2026.12.15 ships no readTables() virtual-table copy.
     "2026.12.15": {"service", "dashboard", "fs-safe", "native", "loader", "migrate", "ancestor", "lifecycle",
-                   "backup", "pidns", "preserve", "vecload", "vecnative"},
+                   "backup", "pidns", "preserve", "archive", "vecload", "vecnative"},
 }
 # (file name part, anchor, replacement, expected error): the first anchor the release ships is used.
 MISSING_ANCHORS = (

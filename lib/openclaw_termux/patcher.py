@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
 
-PATCHER_SHA256 = "7f67796328d6e79c1ceeed05ca8d3679002fb1338b20c770639680abf3fd232a"
+PATCHER_SHA256 = "20764a893ee9832af1eca59208008f750ab264acedd4590327ecafcad6fffa30"
 
 # Patch types the patcher reports, in its own reporting order. "native" is the relinked fs-safe addon;
 # "vecnative" is the Android build of sqlite-vec's vec0, reported only when the dist uses sqlite-vec.
@@ -34,6 +34,7 @@ PATCH_TYPES = (
     "pidns",
     "vtab",
     "preserve",
+    "archive",
     "vecload",
     "native",
     "vecnative",

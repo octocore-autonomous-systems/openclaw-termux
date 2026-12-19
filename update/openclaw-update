@@ -84,7 +84,7 @@ ALLOW_SCRIPTS="${OPENCLAW_UPDATE_ALLOW_SCRIPTS:-@google/genai,esbuild,protobufjs
 REHEARSAL_ROOT="${OPENCLAW_UPDATE_REHEARSAL_DIR:-$HOME/.cache/openclaw-update/rehearsal}"
 REHEARSAL_PORT="${OPENCLAW_UPDATE_REHEARSAL_PORT:-18999}"
 REHEARSAL_TIMEOUT="${OPENCLAW_UPDATE_REHEARSAL_TIMEOUT:-900}"
-PATCH_TYPES='service|dashboard|fs-safe|loader|proc|migrate|birth|owner|ancestor|lifecycle|backup|pidns|vtab|preserve|vecload'
+PATCH_TYPES='service|dashboard|fs-safe|loader|proc|migrate|birth|owner|ancestor|lifecycle|backup|pidns|vtab|preserve|archive|vecload'
 SPEC="latest"
 CHECK_ONLY=0
 RUN_DOCTOR=1
@@ -343,6 +343,11 @@ PY
         id="$(basename "$(dirname "$src")")"
         mkdir -p "$ISO/.openclaw/agents/$id/agent"
         [[ -f "$src/openclaw-agent.sqlite" ]] && dbs+=("agents/$id/agent/openclaw-agent.sqlite")
+        # Cold transcript archives are required history: the database rows refer to them.
+        if [[ -d "$LIVE_STATE/agents/$id/sessions/cold" ]]; then
+            mkdir -p "$ISO/.openclaw/agents/$id/sessions"
+            cp -Rp "$LIVE_STATE/agents/$id/sessions/cold" "$ISO/.openclaw/agents/$id/sessions/" || return 1
+        fi
         [[ -f "$src/models.json" ]] && install -m 600 "$src/models.json" "$ISO/.openclaw/agents/$id/agent/models.json"
     done
     # OpenClaw >= 2026.11 keeps local device identities in client/credentials.sqlite; the
