@@ -101,6 +101,24 @@ Changing the patch set means changing that file, this hash and `PATCHER_SHA256` 
 [`lib/openclaw_termux/patcher.py`](lib/openclaw_termux/patcher.py) in one pull request. A test
 fails otherwise.
 
+### The interim update script
+
+Until `openclaw-termux update` exists, [`update/openclaw-update`](update/openclaw-update) is the
+working update path. It rehearses the new version on an isolated copy of the live state, then stops
+the gateway, installs, patches, migrates and starts it again. It needs `openclaw-patch-android` on
+the `PATH`. Install both from a checkout, and keep the installed copies identical to the repository:
+
+```sh
+install -m 700 patch/openclaw-patch-android update/openclaw-update ~/.local/bin/
+openclaw-update --rehearse-only latest   # never touches the live install
+openclaw-update latest
+```
+
+A reboot leaves the gateway's database leases behind. If Android then gives the old gateway's PID to
+another app, OpenClaw takes the owner for alive and `doctor --fix` refuses to run. The script
+releases a lease only if its owner is provably gone, for example because it predates the boot.
+`openclaw-update --release-dead-leases --dry-run` shows what it would release.
+
 ## Contributing
 
 Contributions are welcome. Please:
@@ -117,7 +135,7 @@ Contributions are welcome. Please:
    OPENCLAW_TERMUX_RELEASE=2026.10.4 python3 -m unittest tests.test_release   # needs npm and network
    OPENCLAW_TERMUX_RELEASE=2026.10.4 OPENCLAW_TERMUX_ANDROID_APPLY=1 \
      python3 -m unittest tests.test_android_apply                             # Termux only
-   shellcheck bin/openclaw-termux patch/openclaw-patch-android
+   shellcheck bin/openclaw-termux patch/openclaw-patch-android update/openclaw-update
    ```
 
 4. **Keep changes focused,** with a clear description of what changed and why. Changes to the
